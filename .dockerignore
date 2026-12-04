@@ -1,0 +1,16 @@
+.git/
+.github/
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+demo_output/
+outputs/
+data_cache/
+.geo_cache/
+*.h5ad
+*.gz
+*.zip
+*.docx
+.env

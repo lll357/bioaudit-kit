@@ -105,7 +105,23 @@ pred_ic50, qc = predict_drug_sensitivity_ridge(gdsc_expr, gdsc_ic50, expr_genes_
 ml_res = run_nested_cv_classification_benchmark(X_samples_by_genes, y_binary, outer_folds=5, inner_folds=3)
 ```
 
-### 6. Run Automated Tests & Linter
+### 6. Real Public GEO Cohort Benchmark Notebook (`GSE42568`)
+Browse the fully executed, real-data Jupyter Notebook with embedded tables and 300 DPI figures directly on GitHub:
+- **[`notebooks/01_real_geo_benchmark_GSE42568.ipynb`](notebooks/01_real_geo_benchmark_GSE42568.ipynb)** — Real Affymetrix `GPL570` breast cancer cohort (`n = 121`: 104 tumors + 17 normal) demonstrating official probe collapse, Gate 0/2 audits, adipocyte/endothelial tissue-composition confounding (`FABP4`/`PECAM1` vs. `EPCAM`/`MKI67`), `ssGSEA` + `ULM` TF activity, 10-lineage TME deconvolution, 4-tier stepwise Cox RFS, and anti-leakage Nested-CV `ER+` vs. `ER-` classification (ROC, Calibration & DCA).
+
+### 7. Zero-Setup Reproducible Docker Container (Python + R Dual-Stack)
+```bash
+# Build the Python 3.11 + R 4.4.1 (limma + GSVA) reproducible image
+docker build -t bioaudit-kit:0.2.0 .
+
+# Verify both Python and R environments inside the container
+docker run --rm bioaudit-kit:0.2.0 env-check
+
+# Run full Python + R dual-stack demo and export reports/figures to host
+docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.2.0 demo --out /work/out --run-r
+```
+
+### 8. Run Automated Tests & Linter
 ```bash
 ruff check src tests
 pytest -v

@@ -15,7 +15,7 @@ from sklearn.ensemble import (
     HistGradientBoostingClassifier,
     RandomForestClassifier,
 )
-from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.feature_selection import SelectKBest, VarianceThreshold, f_classif
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
@@ -57,15 +57,14 @@ def compute_decision_curve(
 
 
 def _default_model_specs(n_features: int, seed: int) -> dict[str, tuple[Pipeline, dict[str, list[Any]]]]:
-    k_opts = sorted({min(n_features, k) for k in (5, 10, 20, n_features) if k <= n_features})
-    if not k_opts:
-        k_opts = [n_features]
+    k_opts: list[Any] = [k for k in (5, 10, 20) if k < n_features] + ["all"]
 
     return {
         "Logistic_L2": (
             Pipeline(
                 [
                     ("imp", SimpleImputer(strategy="median")),
+                    ("vt", VarianceThreshold()),
                     ("sc", StandardScaler()),
                     ("sel", SelectKBest(score_func=f_classif)),
                     ("clf", LogisticRegression(max_iter=1000, random_state=seed)),
@@ -77,6 +76,7 @@ def _default_model_specs(n_features: int, seed: int) -> dict[str, tuple[Pipeline
             Pipeline(
                 [
                     ("imp", SimpleImputer(strategy="median")),
+                    ("vt", VarianceThreshold()),
                     ("sc", StandardScaler()),
                     ("sel", SelectKBest(score_func=f_classif)),
                     (
@@ -96,6 +96,7 @@ def _default_model_specs(n_features: int, seed: int) -> dict[str, tuple[Pipeline
             Pipeline(
                 [
                     ("imp", SimpleImputer(strategy="median")),
+                    ("vt", VarianceThreshold()),
                     ("sel", SelectKBest(score_func=f_classif)),
                     (
                         "clf",
@@ -114,6 +115,7 @@ def _default_model_specs(n_features: int, seed: int) -> dict[str, tuple[Pipeline
             Pipeline(
                 [
                     ("imp", SimpleImputer(strategy="median")),
+                    ("vt", VarianceThreshold()),
                     ("sel", SelectKBest(score_func=f_classif)),
                     (
                         "clf",
@@ -132,6 +134,7 @@ def _default_model_specs(n_features: int, seed: int) -> dict[str, tuple[Pipeline
             Pipeline(
                 [
                     ("imp", SimpleImputer(strategy="median")),
+                    ("vt", VarianceThreshold()),
                     ("sel", SelectKBest(score_func=f_classif)),
                     (
                         "clf",
