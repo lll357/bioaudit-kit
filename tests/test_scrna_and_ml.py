@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import numpy as np
-
 from bioaudit.ml_benchmark import (
     compute_decision_curve,
     run_nested_cv_classification_benchmark,
@@ -34,7 +32,7 @@ def test_scrna_pseudobulk_lr_stemness_and_cnv():
 
     lr = audit_ligand_receptor_comm(sc["expr_cells"], sc["meta_cells"]["celltype"], n_perm=100, seed=42)
     assert not lr.empty
-    top_pairs = set(zip(lr.head(8)["ligand"], lr.head(8)["receptor"]))
+    top_pairs = set(zip(lr.head(8)["ligand"], lr.head(8)["receptor"], strict=True))
     assert ("COL1A1", "ITGB1") in top_pairs or ("VEGFA", "KDR") in top_pairs
 
     stem = audit_stemness_and_pseudotime(sc["expr_cells"])

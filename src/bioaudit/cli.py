@@ -16,9 +16,15 @@ from .clinical_stats import (
     audit_paired_confounders,
     audit_response_ancova_ladder,
     audit_stepwise_cox,
+    hedges_g_unpaired,
     random_effects_meta,
 )
-from .gates import assign_four_tier_verdict, audit_positive_controls, block_duplicate_cohorts
+from .gates import (
+    assign_four_tier_verdict,
+    audit_matrix_scale,
+    audit_metadata_columns,
+    block_duplicate_cohorts,
+)
 from .ml_benchmark import run_nested_cv_classification_benchmark, run_survival_cv_benchmark
 from .pathway import preranked_gsea, ssgsea_score, ulm_activity
 from .plotting import (
@@ -261,6 +267,124 @@ def cmd_demo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_csv(args: argparse.Namespace) -> int:
+    """Run standardized Gate 0-4 + Pathway + TME (+ optional ML & R) audit on real CSV matrices."""
+    from scipy import stats as scipy_stats
+
+    out = Path(args.out)
+    tbl_dir = out / "01_tables"
+    tbl_dir.mkdir(parents=True, exist_ok=True)
+
+    expr_path = Path(args.expr)
+    meta_path = Path(args.meta)
+    expr = pd.read_csv(expr_path, index_col=0)
+    meta = pd.read_csv(meta_path)
+
+    tracker = ProvenanceTracker(study_name=f"Audit_{args.target}", seed=args.seed)
+    tracker.register_input("expression_matrix", expr_path)
+    tracker.register_input("metadata", meta_path)
+
+    # Gate 0: exact column check
+    sample_col = args.sample_col
+    col_audit = audit_metadata_columns(meta, [sample_col, args.group_col])
+
+    # Align expression & metadata
+    meta[sample_col] = meta[sample_col].astype(str)
+    expr.columns = expr.columns.astype(str)
+    common = [s for s in meta[sample_col] if s in expr.columns]
+    if len(common) < 6:
+        raise ValueError(f"Need at least 6 matched samples between expr and meta; found {len(common)}.")
+
+    meta_sub = meta.set_index(sample_col).loc[common].reset_index()
+    mask_grp = meta_sub[args.group_col].astype(str).isin([args.case, args.ctrl])
+    tracker.log_prisma_step(
+        "Group Filter", len(meta_sub), int(mask_grp.sum()), f"Restricted to {args.case} vs {args.ctrl}"
+    )
+    meta_sub = meta_sub.loc[mask_grp].reset_index(drop=True)
+    expr_sub = expr[meta_sub[sample_col].tolist()]
+
+    # Gate 2: matrix scale audit
+    scale_info = audit_matrix_scale(expr_sub.to_numpy(dtype=float))
+    if scale_info["hard_stop"]:
+        raise ValueError(f"Gate 2 HARD STOP: {scale_info}")
+    if scale_info["status"] == "linear_needs_log2":
+        expr_sub = np.log2(np.maximum(expr_sub, 0.0) + 1.0)
+        tracker.add_note("Applied log2(x + 1) transform after Gate 2 detected linear scale.")
+
+    if args.target not in expr_sub.index:
+        raise KeyError(f"Target gene '{args.target}' not found in expression matrix index.")
+
+    case_ids = meta_sub.loc[meta_sub[args.group_col].astype(str) == args.case, sample_col].tolist()
+    ctrl_ids = meta_sub.loc[meta_sub[args.group_col].astype(str) == args.ctrl, sample_col].tolist()
+    case_vals = expr_sub.loc[args.target, case_ids].to_numpy(dtype=float)
+    ctrl_vals = expr_sub.loc[args.target, ctrl_ids].to_numpy(dtype=float)
+
+    mw_p = float(scipy_stats.mannwhitneyu(case_vals, ctrl_vals).pvalue)
+    g_info = hedges_g_unpaired(case_vals, ctrl_vals)
+    loo_info = audit_loo_sensitivity(ctrl_vals, case_vals, paired=False)
+
+    summary_target = {
+        "target": args.target,
+        "case_label": args.case,
+        "ctrl_label": args.ctrl,
+        "n_case": len(case_vals),
+        "n_ctrl": len(ctrl_vals),
+        "case_mean": float(np.mean(case_vals)),
+        "ctrl_mean": float(np.mean(ctrl_vals)),
+        "diff_mean": float(np.mean(case_vals) - np.mean(ctrl_vals)),
+        "mannwhitney_p": mw_p,
+        "hedges_g": g_info["g"],
+        "hedges_g_ci_low": g_info["ci_low"],
+        "hedges_g_ci_high": g_info["ci_high"],
+        "loo_max_p": loo_info["loo_max_p"],
+        "loo_loses_sig": loo_info["loo_loses_sig"],
+        "matrix_scale_status": scale_info["status"],
+    }
+    pd.DataFrame([summary_target]).to_csv(tbl_dir / "target_audit_summary.csv", index=False)
+    tracker.log_params("clinical_stats", {"gate0_columns": col_audit, "scale": scale_info["status"]})
+
+    # Pathway & TME (gracefully runs on overlapping curated genes)
+    try:
+        ss = ssgsea_score(expr_sub)
+        if not ss.empty:
+            ss.to_csv(tbl_dir / "ssgsea_scores.csv")
+            tracker.log_params("pathway", {"n_pathways_ssgsea": int(ss.shape[0])})
+    except ValueError:
+        pass
+
+    tme = score_tme_microenvironment(expr_sub)
+    if not tme.empty:
+        tme.to_csv(tbl_dir / "tme_scores.csv")
+        tme_corr = correlate_target_with_tme(expr_sub.loc[args.target], tme)
+        tme_corr.to_csv(tbl_dir / "tme_target_corr.csv", index=False)
+        tracker.log_params("tme_drug", {"n_tme_features": int(tme.shape[1])})
+
+    if args.run_ml:
+        y_bin = pd.Series((meta_sub[args.group_col].astype(str) == args.case).astype(int).values)
+        ml_res = run_nested_cv_classification_benchmark(
+            expr_sub.T, y_bin, outer_folds=5, inner_folds=3, seed=args.seed
+        )
+        ml_res["summary"].to_csv(tbl_dir / "ml_nested_cv_benchmark.csv", index=False)
+        tracker.log_params("ml_benchmark", {"best_classifier": ml_res["best_model"]})
+
+    if args.run_r:
+        r_res = run_r_limma_gsva(
+            expr_sub,
+            meta_sub,
+            group_col=args.group_col,
+            case_label=args.case,
+            ctrl_label=args.ctrl,
+            out_dir=out / "03_r_dual_stack",
+            rscript=args.rscript,
+        )
+        tracker.log_r_session(r_res["session_info"])
+
+    tracker.save_json(out / "provenance.json")
+    tracker.save_methods_draft(out / "METHODS_DRAFT.md")
+    print(json.dumps(summary_target, indent=2, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="bioaudit", description="bioaudit-kit multi-omics audit CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -275,6 +399,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--run-r", action="store_true", help="Also execute native R limma/GSVA bridge")
     p_demo.add_argument("--rscript", default=None, help="Optional explicit path to Rscript")
     p_demo.set_defaults(func=cmd_demo)
+
+    p_csv = sub.add_parser("audit-csv", help="Audit a real expression CSV (genes x samples) + metadata CSV")
+    p_csv.add_argument("--expr", required=True, help="Expression CSV (rows=genes, cols=samples)")
+    p_csv.add_argument("--meta", required=True, help="Sample metadata CSV")
+    p_csv.add_argument("--target", required=True, help="Target gene symbol to audit")
+    p_csv.add_argument("--sample-col", default="sample_id", help="Exact sample ID column in metadata")
+    p_csv.add_argument("--group-col", required=True, help="Exact group column in metadata")
+    p_csv.add_argument("--case", required=True, help="Case group label")
+    p_csv.add_argument("--ctrl", required=True, help="Control group label")
+    p_csv.add_argument("--out", default="./audit_csv_output", help="Output directory")
+    p_csv.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
+    p_csv.add_argument("--run-ml", action="store_true", help="Also run anti-leakage nested-CV ML benchmark")
+    p_csv.add_argument("--run-r", action="store_true", help="Also run native R limma/GSVA bridge")
+    p_csv.add_argument("--rscript", default=None, help="Optional explicit path to Rscript")
+    p_csv.set_defaults(func=cmd_audit_csv)
 
     return p
 

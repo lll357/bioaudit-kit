@@ -241,7 +241,7 @@ def generate_bulk_omics_and_gdsc(
 def generate_scrna_dataset(n_cells: int = 320, seed: int = 42) -> dict[str, Any]:
     """Generate synthetic single-cell dataset with donors, 4 cell types, LR signals & CNV block."""
     rng = np.random.default_rng(seed + 53)
-    lr_genes = sorted({g for l, r, _ in CURATED_LR_PAIRS for g in (l, r)})
+    lr_genes = sorted({g for lig, rec, _ in CURATED_LR_PAIRS for g in (lig, rec)})
     chr_genes = [f"CHR1_{i:02d}" for i in range(25)] + [f"CHR8_{i:02d}" for i in range(25)]
     genes = ["DRIVER", "BYSTANDER", "ESR1", "EPCAM", "FABP4", "PECAM1"] + [
         g for g in lr_genes if g not in {"DRIVER", "BYSTANDER", "ESR1", "EPCAM", "FABP4", "PECAM1"}

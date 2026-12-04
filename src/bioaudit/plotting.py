@@ -6,12 +6,12 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_curve
-
 
 PALETTE = {
     "navy": "#1B365D",
@@ -204,7 +204,7 @@ def plot_lr_bubble(lr_df: pd.DataFrame, out_path: str | Path, top_n: int = 12) -
         zorder=3,
     )
     ax.set_yticks(y_pos)
-    ax.set_yticklabels([f"{a}  ({p})" for a, p in zip(sub["axis"], sub["pair"])])
+    ax.set_yticklabels([f"{a}  ({p})" for a, p in zip(sub["axis"], sub["pair"], strict=True)])
     ax.set_xlabel("Mean Ligand–Receptor Expression Score")
     ax.set_title("Top Single-Cell Ligand–Receptor Communication Axes", loc="left", pad=10)
     ax.grid(axis="x", linestyle=":", alpha=0.45)

@@ -1,5 +1,10 @@
 # bioaudit-kit
 
+[![CI](https://github.com/lll357/bioaudit-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/lll357/bioaudit-kit/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![R Dual-Stack](https://img.shields.io/badge/R-4.x%20Dual--Stack-276DC3?logo=r&logoColor=white)](r/R_packages.txt)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **Reviewer-grade, reproducible Python + R multi-omics & clinical biostatistics audit engine.**
 
 > *Suspect first, conclude last.* `bioaudit-kit` turns senior bioinformatics audit gates into a modular, zero-hardcoded-path, CI-verified analysis engine—preventing confirmation bias, tissue-shrinkage false positives, pseudoreplication, and machine-learning data leakage.
@@ -61,8 +66,48 @@ Generates a deterministic synthetic multi-cohort benchmark (paired pre/post coho
 bioaudit demo --out ./demo_output --seed 42
 ```
 
-### 4. Run Automated Tests
+### 4. Run Directly on Real Expression + Metadata CSVs
 ```bash
+bioaudit audit-csv \
+  --expr ./expr_genes_by_samples.csv \
+  --meta ./clinical_meta.csv \
+  --target MKI67 \
+  --sample-col sample_id \
+  --group-col response_group \
+  --case Resistant \
+  --ctrl Sensitive \
+  --out ./my_audit \
+  --run-ml
+```
+
+### 5. Python API Cookbook
+```python
+from bioaudit.clinical_stats import audit_response_ancova_ladder, random_effects_meta
+from bioaudit.pathway import ssgsea_score, ulm_activity
+from bioaudit.tme_drug import score_tme_microenvironment, predict_drug_sensitivity_ridge
+from bioaudit.scrna import audit_donor_pseudobulk, audit_ligand_receptor_comm
+from bioaudit.ml_benchmark import run_nested_cv_classification_benchmark
+
+# 1. Standardized 4-tier ANCOVA ladder (M1 Base -> M4 Full)
+anc = audit_response_ancova_ladder(
+    df_cohort, before_col="GENE_Before", after_col="GENE_After", is_nr_col="is_NR",
+    subtype_prolif_cols=("MKI67_Before", "ESR1_Before"),
+    tissue_delta_cols=("d_FABP4", "d_PECAM1", "d_EPCAM", "d_COL1A1"),
+)
+
+# 2. Pathway (ssGSEA) & TF Activity (ULM) + TME & Drug IC50
+ss_scores = ssgsea_score(expr_genes_by_samples)
+tf_t, tf_p = ulm_activity(expr_genes_by_samples)
+tme_scores = score_tme_microenvironment(expr_genes_by_samples)
+pred_ic50, qc = predict_drug_sensitivity_ridge(gdsc_expr, gdsc_ic50, expr_genes_by_samples)
+
+# 3. Anti-Leakage Nested-CV ML Benchmark (ROC, Calibration, DCA)
+ml_res = run_nested_cv_classification_benchmark(X_samples_by_genes, y_binary, outer_folds=5, inner_folds=3)
+```
+
+### 6. Run Automated Tests & Linter
+```bash
+ruff check src tests
 pytest -v
 ```
 

@@ -10,7 +10,6 @@ import pandas as pd
 from scipy import stats
 from statsmodels.stats.multitest import multipletests
 
-
 CURATED_ONCOLOGY_GENESETS: dict[str, list[str]] = {
     "HALLMARK_ESTROGEN_RESPONSE_EARLY": [
         "ESR1", "PGR", "TFF1", "GREB1", "XBP1", "FOXA1", "GATA3", "CA12", "MYB", "AGR2",

@@ -11,7 +11,6 @@ from sklearn.linear_model import RidgeCV
 from sklearn.model_selection import KFold, cross_val_predict
 from statsmodels.stats.multitest import multipletests
 
-
 TME_LINEAGE_SIGNATURES: dict[str, list[str]] = {
     "CD8_T": ["CD8A", "CD8B", "GZMA", "GZMB", "PRF1", "NKG7"],
     "Treg": ["FOXP3", "IL2RA", "CTLA4", "TIGIT", "IKZF2"],

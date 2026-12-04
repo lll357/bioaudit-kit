@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -11,7 +12,6 @@ from sklearn.decomposition import PCA
 from statsmodels.stats.multitest import multipletests
 
 from .clinical_stats import hedges_g_unpaired
-
 
 CURATED_LR_PAIRS: list[tuple[str, str, str]] = [
     # (ligand, receptor, pathway)
@@ -113,13 +113,17 @@ def audit_ligand_receptor_comm(
         Cell-type labels indexed identically to expr_cells.
     """
     pairs = lr_pairs or CURATED_LR_PAIRS
-    avail_pairs = [(l, r, pw) for (l, r, pw) in pairs if l in expr_cells.columns and r in expr_cells.columns]
+    avail_pairs = [
+        (lig, rec, pw)
+        for (lig, rec, pw) in pairs
+        if lig in expr_cells.columns and rec in expr_cells.columns
+    ]
     if not avail_pairs:
         return pd.DataFrame(
             columns=["source", "target", "ligand", "receptor", "pathway", "lr_score", "src_pct", "tgt_pct", "p_val", "fdr_bh"]
         )
 
-    genes_needed = sorted({g for l, r, _ in avail_pairs for g in (l, r)})
+    genes_needed = sorted({g for lig, rec, _ in avail_pairs for g in (lig, rec)})
     X = expr_cells[genes_needed].to_numpy(dtype=float)
     gene_idx = {g: i for i, g in enumerate(genes_needed)}
     ct_labels = celltypes.loc[expr_cells.index].astype(str).to_numpy()

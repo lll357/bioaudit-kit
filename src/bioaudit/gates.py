@@ -7,7 +7,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-
 KNOWN_COHORT_OVERLAPS: dict[str, set[str]] = {
     "GSE126870": {"GSE105777"},
     "GSE105777": {"GSE126870"},

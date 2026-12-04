@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "bioaudit-kit: Reviewer-Grade Reproducible Python + R Multi-Omics Audit Engine"
+message: "If you use bioaudit-kit in academic research or reproducible bioinformatics workflows, please cite it as below."
+type: software
+authors:
+  - alias: "lll357"
+    name: "LU"
+repository-code: "https://github.com/lll357/bioaudit-kit"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-04"
+keywords:
+  - bioinformatics
+  - biostatistics
+  - reproducibility
+  - meta-analysis
+  - single-cell
+  - transcriptomics
+  - machine-learning

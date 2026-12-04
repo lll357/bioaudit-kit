@@ -60,3 +60,39 @@ def test_r_dual_stack_limma_gsva_when_r_available(tmp_path: Path):
     assert {"gene", "logFC", "P.Value", "adj.P.Val"}.issubset(res["limma"].columns)
     assert "r_version" in res["session_info"]
     assert res["session_info"]["n_samples"] == 40
+
+
+def test_cli_audit_csv_end_to_end(tmp_path: Path):
+    bulk = generate_bulk_omics_and_gdsc(n_samples=48, seed=42)
+    expr_csv = tmp_path / "expr.csv"
+    meta_csv = tmp_path / "meta.csv"
+    bulk["expr"].to_csv(expr_csv, index=True)
+    bulk["meta"].to_csv(meta_csv, index=False)
+
+    out_dir = tmp_path / "csv_audit_out"
+    rc = cli_main(
+        [
+            "audit-csv",
+            "--expr",
+            str(expr_csv),
+            "--meta",
+            str(meta_csv),
+            "--target",
+            "DRIVER",
+            "--sample-col",
+            "sample_id",
+            "--group-col",
+            "response_group",
+            "--case",
+            "Resistant",
+            "--ctrl",
+            "Sensitive",
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "01_tables" / "target_audit_summary.csv").exists()
+    assert (out_dir / "01_tables" / "tme_target_corr.csv").exists()
+    assert (out_dir / "provenance.json").exists()
+    assert (out_dir / "METHODS_DRAFT.md").exists()
