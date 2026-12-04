@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run unit and integration tests
+        run: pytest -v
+
+      - name: Run deterministic public demo smoke test
+        run: |
+          bioaudit env-check
+          bioaudit demo --out ./ci_demo_out --seed 42
+          test -f ./ci_demo_out/provenance.json
+          test -f ./ci_demo_out/METHODS_DRAFT.md
+          test -f ./ci_demo_out/AUDIT_REPORT.docx
+          test -f ./ci_demo_out/02_figures/fig1_ancova_meta_forest.png
+          test -f ./ci_demo_out/02_figures/fig4_ml_roc_cal_dca.png

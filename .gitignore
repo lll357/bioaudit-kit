@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+
+# Generated demo / run outputs (keep examples scripts, ignore large generated artifacts)
+outputs/
+demo_output/
+data_cache/
+*.h5ad
+*.rds
+*.RData
+*.gz
+*.zip
+*.tsv
+*.csv
+!examples/*.csv
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env

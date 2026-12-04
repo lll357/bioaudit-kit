@@ -1,0 +1,22 @@
+study_name: "Public_Synthetic_MultiOmics_Demo"
+seed: 42
+targets:
+  primary: ["DRIVER"]
+  bystander_control: ["BYSTANDER"]
+  positive_controls:
+    MKI67: +1
+    PGR: -1
+ancova_ladder:
+  min_resid_df: 5
+  subtype_prolif_covariates: ["MKI67_Before", "ESR1_Before"]
+  tissue_delta_covariates: ["d_FABP4", "d_PECAM1", "d_EPCAM", "d_COL1A1"]
+ml_benchmark:
+  outer_folds: 5
+  inner_folds: 3
+  require_nested_cv: true
+r_dual_stack:
+  enabled: true
+  scripts:
+    - "r/run_limma_gsva.R"
+    - "r/run_seurat_cellchat.R"
+    - "r/run_oncopredict_bridge.R"

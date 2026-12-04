@@ -1,0 +1,22 @@
+# Core CRAN packages
+jsonlite
+dplyr
+tidyr
+ggplot2
+survival
+survminer
+lme4
+
+# Core Bioconductor packages
+limma
+edgeR
+DESeq2
+GSVA
+clusterProfiler
+fgsea
+ComplexHeatmap
+
+# Optional advanced R packages (single-cell & drug sensitivity)
+Seurat
+CellChat
+oncoPredict
