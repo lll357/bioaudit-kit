@@ -22,6 +22,9 @@
 | **TME & Drug Sensitivity** | `bioaudit.tme_drug` | ESTIMATE-style Immune/Stromal/Purity + 10-lineage TME scoring, checkpoint exhaustion audit, Geeleher/oncoPredict-style Ridge IC50 drug sensitivity predictor |
 | **Single-Cell & Mechanism Trio** | `bioaudit.scrna` | Donor-level pseudobulk + ambient RNA QC + BH-FDR, ligand-receptor cell-cell communication (LIANA-style permutation test), CytoTRACE-like stemness & diffusion pseudotime, sliding-window malignant CNV proxy |
 | **Anti-Leakage ML Benchmark** | `bioaudit.ml_benchmark` | Strict **Nested Cross-Validation** (all scaling & feature selection fit inside training folds), multi-model diagnostic & survival benchmark, ROC/PR-AUC, Brier, Calibration Curve, Decision Curve Analysis (DCA), permutation importance |
+| **Mendelian Randomization** | `bioaudit.mendelian` | Weak-instrument $F > 10$ & palindromic QC, IVW (Multiplicative RE / FE), MR-Egger (+ pleiotropy intercept), Weighted Median, Cochran's $Q$, LOO + 4-panel MR figure & R `TwoSampleMR` bridge |
+| **Multi-Omics Intersections** | `bioaudit.intersections` | Exact exclusive overlaps, pairwise Jaccard & Fisher P, publication UpSet dot-matrix, 3-layer cubic Bezier Sankey (Target → Pathway → Drug), jewel-tone Venn |
+| **Molecular Docking & 3D** | `bioaudit.docking` | RCSB PDB / PubChem auto-fetch, OpenBabel PDBQT prep (Unicode-path safe), AutoDock Vina 1.2 docking, heavy-atom H-bond/hydrophobic profiling, headless PyMOL 3D ray-tracing + 2D contact schematic |
 | **R Dual-Stack Bridge** | `bioaudit.r_bridge` + `r/` | Auto-discovers `Rscript` across OSes; runs native R `limma` + `GSVA`, `Seurat`/`CellChat` bridge, and `oncoPredict` bridge with full `sessionInfo()` logging |
 | **Publication Plots & Reports** | `bioaudit.plotting`, `bioaudit.reporting` | 300 DPI Nature/Okabe-Ito figures (Forest, ANCOVA ladder, ROC+Calibration+DCA, LR bubble, TME heatmap) + structured Markdown/Word (`.docx`) reports |
 
@@ -134,6 +137,10 @@ pytest -v
 ![Standardized 4-Tier ANCOVA Meta-Analysis](docs/assets/fig1_ancova_meta_forest.png)
 
 ![Anti-Leakage Nested-CV ROC, Calibration and DCA](docs/assets/fig4_ml_roc_cal_dca.png)
+
+![Two-Sample Mendelian Randomization 4-Panel Suite](docs/assets/fig5_mr_four_panel.png)
+
+![AutoDock Vina + PyMOL 3D Ray-Traced Molecular Docking (ESR1 + 4-OHT)](docs/assets/fig6_docking_3ert_multipanel.png)
 
 ---
 

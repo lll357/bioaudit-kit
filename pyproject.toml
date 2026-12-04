@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bioaudit-kit"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reviewer-grade, reproducible Python + R multi-omics & clinical biostatistics audit engine."
 readme = "README.md"
 license = { text = "MIT" }
@@ -59,12 +59,18 @@ ml = [
     "shap>=0.44",
     "xgboost>=2.0",
 ]
+docking = [
+    "rdkit>=2024.3",
+    "meeko>=0.5",
+    "openbabel-wheel>=3.1",
+    "pymol-open-source>=3.0",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
 ]
 all = [
-    "bioaudit-kit[pathway,scrna,ml,dev]",
+    "bioaudit-kit[pathway,scrna,ml,docking,dev]",
 ]
 
 [project.scripts]
