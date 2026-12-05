@@ -112,12 +112,14 @@ def plot_upset_publication(
     top_combos = combo_counts.most_common(max_intersections)
     n_cols = len(top_combos)
 
-    fig = plt.figure(figsize=(max(9.2, 0.56 * n_cols + 4.4), max(5.2, 0.54 * n_sets + 3.2)))
+    max_lbl_len = max((len(s) for s in set_names), default=10)
+    lbl_ratio = max(1.25, min(3.0, max_lbl_len * 0.095))
+    fig = plt.figure(figsize=(max(9.8, 0.56 * n_cols + 3.8 + lbl_ratio * 1.15), max(5.2, 0.54 * n_sets + 3.2)))
     gs = gridspec.GridSpec(
         2, 3, figure=fig,
-        width_ratios=[1.25, 1.05, max(3.2, n_cols * 0.44)],
+        width_ratios=[1.25, lbl_ratio, max(3.2, n_cols * 0.44)],
         height_ratios=[1.65, max(1.15, n_sets * 0.30)],
-        hspace=0.06, wspace=0.04,
+        hspace=0.06, wspace=0.08,
     )
 
     ax_top = fig.add_subplot(gs[0, 2])
