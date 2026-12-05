@@ -17,16 +17,17 @@
 | :--- | :--- | :--- |
 | **Provenance & Methods** | `bioaudit.provenance` | Logs input SHA256 hashes, Python/R package versions, git SHA, random seed, PRISMA counts → `provenance.json` + auto-drafted SCI `METHODS_DRAFT.md` |
 | **Hard Audit Gates (0–3, 6)** | `bioaudit.gates` | Exact clinical column whitelisting, matrix scale diagnostics, duplicate cohort blocking, pharmacodynamic positive controls, honest 4-tier verdict |
-| **Clinical Biostatistics (Gate 4)** | `bioaudit.clinical_stats` | Paired tissue-composition OLS residuals (`FABP4/PECAM1/EPCAM/COL1A1`), Leave-One-Out (LOO), standardized 4-tier ANCOVA ladder (`M1–M4` with HC3, exact t-CI, Rank-ANCOVA & `df >= 5` guard), longitudinal LMM, Random-Effects Meta (**REML / Paule-Mandel / DL + HKSJ + 95% Prediction Interval**, `I²`, LOO, Egger), 4-tier stepwise Cox PH |
+| **GEO Ingestion & Reference Hub** | `bioaudit.geo_io`, `bioaudit.datasets` | Ragged-safe NCBI GEO `series_matrix.txt(.gz)` parser, GPL annotation loader/cacher, transparent multi-mapped probe collapse (`max_iqr`/`max_mean`/`median`), 15 curated oncology hallmarks, 10 TF regulons, 25 LR pairs & SHA256-verified cache |
+| **Clinical Biostatistics (Gate 4)** | `bioaudit.clinical_stats` | Paired tissue-composition OLS residuals (`FABP4/PECAM1/EPCAM/COL1A1`), Leave-One-Out (LOO), standardized 4-tier ANCOVA ladder (`M1–M4` with HC3, exact t-CI, Rank-ANCOVA & `df >= 5` guard), longitudinal LMM, Random-Effects Meta (**REML / Paule-Mandel / DL + HKSJ + 95% Prediction Interval**, `I²`, LOO, Egger), 4-tier stepwise Cox PH (**with Schoenfeld PH test**), **Greenwood RMST difference** (cross-verified `< 1e-6` vs R `survival`), and **Batch-PCA confounding audit** |
 | **Pathway & TF Activity** | `bioaudit.pathway` | Tie-aware vectorized ssGSEA (aligned with R `GSVA`, `r > 0.995`), exact `O(k log k)` vectorized Pre-ranked GSEA (`gseapy` auto-route + offline engine), single-BLAS ULM pathway & TF activity inference (`decoupler`-aligned) |
-| **TME & Drug Sensitivity** | `bioaudit.tme_drug` | ESTIMATE-style Immune/Stromal/Purity + 10-lineage TME scoring, checkpoint exhaustion audit, Geeleher/oncoPredict-style Ridge IC50 drug sensitivity predictor |
+| **TME Deconvolution & Drug IC50** | `bioaudit.tme_drug` | ESTIMATE-style Immune/Stromal/Purity + 10-lineage TME scoring, **linear-space NNLS (EPIC-style) & Nu-SVR (CIBERSORT-style) bulk deconvolution** with permutation P-values, Geeleher/oncoPredict-style Ridge IC50 predictor |
 | **Single-Cell & Mechanism Trio** | `bioaudit.scrna` | Native `AnnData` + `scipy.sparse` support; donor pseudobulk (`PyDESeq2` auto-route + OLS-HC3 fallback) & ambient RNA QC, geometric LR permutation communication, CytoTRACE-like stemness & true **Haghverdi (2016) Diffusion / Geodesic Pseudotime**, **chromosome-bounded** sliding-window CNV proxy |
-| **Anti-Leakage ML Benchmark** | `bioaudit.ml_benchmark` | Strict **Nested Cross-Validation** (all scaling & feature selection fit inside training folds), exact **DeLong ROC-AUC 95% CI & two-model Z-test** (cross-verified `< 1e-7` vs R `pROC`), multi-model diagnostic (with optional `XGBoost`/`SHAP`) & survival benchmark, active-feature permutation importance, Calibration & DCA |
+| **Anti-Leakage ML Benchmark** | `bioaudit.ml_benchmark` | Strict **Fold-Cached Nested Cross-Validation** (zero leakage, 40× fewer redundant preprocessing fits), exact **DeLong ROC-AUC 95% CI & two-model Z-test** (cross-verified `< 1e-7` vs R `pROC`), multi-model diagnostic (with optional `XGBoost`/`SHAP`) & survival CV with bootstrap C-index CI, Calibration & DCA |
 | **Mendelian Randomization** | `bioaudit.mendelian` | True two-sample GWAS allele/strand harmonization (`harmonize_two_sample_gwas`), weak-instrument `F > 10` & palindromic EAF QC, IVW (MRE/FE), Weighted Median, **Weighted Mode**, MR-Egger (+ `I²_GX` NOME check), **MR-PRESSO** outlier detection & corrected IVW, **Steiger** directionality test + 4-panel figure & R `TwoSampleMR` bridge |
 | **Multi-Omics Intersections** | `bioaudit.intersections` | Exact exclusive overlaps, pairwise Jaccard & Fisher P, publication UpSet dot-matrix, 3-layer cubic Bezier Sankey (Target → Pathway → Drug), jewel-tone Venn |
 | **Molecular Docking & 3D** | `bioaudit.docking` | RCSB PDB / PubChem auto-fetch, physiological pH 7.4 **Meeko + RDKit** ligand PDBQT prep (Unicode-path safe), AutoDock Vina 1.2 docking, **in-place symmetry-corrected Redocking RMSD (`< 2.0 Å` gate)**, geometry-typed H-bond/Salt Bridge/π–π/Halogen/Hydrophobic profiling, headless PyMOL 3D ray-tracing + 2D contact schematic |
 | **R Dual-Stack Bridge** | `bioaudit.r_bridge` + `bioaudit.r_scripts` | Wheel/Docker-safe `importlib.resources` bundled R scripts; cross-OS + Windows Registry `Rscript` auto-discovery; complete Python wrappers for native R `limma` + `GSVA`, `TwoSampleMR`, `oncoPredict`, and `Seurat`/`CellChat` with `sessionInfo()` logging |
-| **Publication Plots & Reports** | `bioaudit.plotting`, `bioaudit.reporting` | 300 DPI Nature/Okabe-Ito figures (Forest, ANCOVA ladder, ROC+Calibration+DCA, LR bubble, TME heatmap) + structured Markdown/Word (`.docx`) reports |
+| **Publication Plots & Dashboards** | `bioaudit.plotting`, `bioaudit.reporting` | 300 DPI Nature/Okabe-Ito figures (Forest, ANCOVA ladder, **KM + At-Risk + RMST**, **2D-repulsed Volcano**, ROC+Calibration+DCA, LR bubble, TME lollipop) + synchronized Markdown, Word (`.docx`), and **self-contained base64 HTML audit dashboard** |
 
 ---
 
@@ -71,7 +72,13 @@ bioaudit demo --out ./demo_output --seed 42
 
 ### 4. YAML-Driven Pipeline & Real-Data CLI Commands
 ```bash
-# Run a YAML-configured audit workflow
+# Inspect exact GEO phenotype columns first (Gate 0 helper), then run full real GEO audit -> MD + DOCX + HTML
+bioaudit geo-audit --matrix ./GSE42568_series_matrix.txt.gz --inspect-only
+bioaudit geo-audit --matrix ./GSE42568_series_matrix.txt.gz --auto-gpl \
+  --target CDC7 --group-col char_tissue --case "breast cancer" --ctrl "normal breast" \
+  --deconv-method nnls --run-ml --run-r --out ./gse42568_audit
+
+# Run a single- or multi-stage YAML-configured audit workflow (`mode: pipeline`)
 bioaudit run examples/demo_config.yaml --out ./yaml_demo_out
 
 # Audit real expression + metadata CSVs (add --pair-col patient_id for paired pre/post + tissue residual check)
@@ -127,13 +134,13 @@ Browse the fully executed, real-data Jupyter Notebook with embedded tables and 3
 ### 7. Zero-Setup Reproducible Docker Container (Python + R Dual-Stack)
 ```bash
 # Build the Python 3.11 + R 4.4.1 (limma + GSVA) reproducible image
-docker build -t bioaudit-kit:0.4.0 .
+docker build -t bioaudit-kit:0.5.0 .
 
 # Verify both Python and R environments inside the container
-docker run --rm bioaudit-kit:0.4.0 env-check
+docker run --rm bioaudit-kit:0.5.0 env-check
 
 # Run full Python + R dual-stack demo and export reports/figures to host
-docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.4.0 demo --out /work/out --run-r
+docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.5.0 demo --out /work/out --run-r
 ```
 
 ### 8. Run Automated Tests & Linter

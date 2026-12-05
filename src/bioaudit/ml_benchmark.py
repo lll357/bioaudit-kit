@@ -1,7 +1,8 @@
-"""Anti-leakage Machine Learning Benchmark: Nested CV, DeLong ROC Test, Calibration, DCA, XGBoost/SHAP."""
+"""Anti-leakage Machine Learning Benchmark: Fold-Cached Nested CV, DeLong ROC Test, Calibration, DCA, XGBoost/SHAP."""
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any
 
@@ -22,7 +23,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
-from sklearn.model_selection import GridSearchCV, KFold, StratifiedKFold
+from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -138,6 +139,7 @@ def _default_model_specs(
     seed: int,
     class_weight: str | None = None,
     include_optional_models: bool = True,
+    rf_jobs: int = 1,
 ) -> dict[str, tuple[Pipeline, dict[str, list[Any]]]]:
     k_opts: list[Any] = [k for k in (5, 10, 20) if k < n_features] + ["all"]
 
@@ -166,8 +168,8 @@ def _default_model_specs(
                         LogisticRegression(
                             solver="saga",
                             l1_ratio=0.5,
-                            tol=1e-3,
-                            max_iter=1500,
+                            tol=2e-3,
+                            max_iter=1200,
                             class_weight=class_weight,
                             random_state=seed,
                         ),
@@ -189,7 +191,7 @@ def _default_model_specs(
                             min_samples_leaf=3,
                             class_weight=class_weight,
                             random_state=seed,
-                            n_jobs=-1,
+                            n_jobs=rf_jobs,
                         ),
                     ),
                 ]
@@ -270,6 +272,100 @@ def _default_model_specs(
     return specs
 
 
+def _prepare_leakfree_inner_cache(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    inner_splits: list[tuple[np.ndarray, np.ndarray]],
+) -> list[dict[str, Any]]:
+    """Pre-fit imputer, variance filter, scaler & univariate F-rank strictly inside each inner training fold.
+
+    Eliminates 40x+ redundant preprocessing across models and grid points while preserving zero data leakage.
+    """
+    cache: list[dict[str, Any]] = []
+    for itr, iva in inner_splits:
+        X_itr_raw, y_itr = X_tr[itr], y_tr[itr]
+        X_iva_raw, y_iva = X_tr[iva], y_tr[iva]
+
+        imp = SimpleImputer(strategy="median")
+        X_itr_imp = imp.fit_transform(X_itr_raw)
+        X_iva_imp = imp.transform(X_iva_raw)
+
+        vt = VarianceThreshold()
+        X_itr_vt = vt.fit_transform(X_itr_imp)
+        X_iva_vt = vt.transform(X_iva_imp)
+
+        sc = StandardScaler()
+        X_itr_sc = sc.fit_transform(X_itr_vt)
+        X_iva_sc = sc.transform(X_iva_vt)
+
+        f_scores, _ = f_classif(X_itr_vt, y_itr)
+        f_scores = np.where(np.isfinite(f_scores), f_scores, -np.inf)
+        rank_order = np.argsort(-f_scores)
+
+        cache.append(
+            {
+                "X_itr_vt": X_itr_vt,
+                "X_iva_vt": X_iva_vt,
+                "X_itr_sc": X_itr_sc,
+                "X_iva_sc": X_iva_sc,
+                "y_itr": y_itr,
+                "y_iva": y_iva,
+                "rank_order": rank_order,
+            }
+        )
+    return cache
+
+
+def _tune_and_refit_with_cache(
+    pipe: Pipeline,
+    param_grid: dict[str, list[Any]],
+    inner_cache: list[dict[str, Any]],
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+) -> tuple[Pipeline, dict[str, Any]]:
+    """Evaluate all grid combos on the leak-free inner fold cache, then refit the winning Pipeline on (X_tr, y_tr)."""
+    needs_scale = "sc" in pipe.named_steps
+    base_clf = pipe.steps[-1][1]
+    k_vals = param_grid.get("sel__k", ["all"])
+    clf_keys = [k for k in param_grid if k.startswith("clf__")]
+    clf_combos = (
+        [dict(zip(clf_keys, vals, strict=True)) for vals in itertools.product(*(param_grid[k] for k in clf_keys))]
+        if clf_keys
+        else [{}]
+    )
+
+    best_score = -np.inf
+    best_params: dict[str, Any] = {}
+
+    for k_val in k_vals:
+        for clf_p in clf_combos:
+            fold_scores: list[float] = []
+            short_p = {ck.split("__", 1)[1]: cv for ck, cv in clf_p.items()}
+            for fd in inner_cache:
+                X_tr_f = fd["X_itr_sc"] if needs_scale else fd["X_itr_vt"]
+                X_va_f = fd["X_iva_sc"] if needs_scale else fd["X_iva_vt"]
+                if k_val == "all" or int(k_val) >= X_tr_f.shape[1]:
+                    X_tr_k, X_va_k = X_tr_f, X_va_f
+                else:
+                    cols = fd["rank_order"][: int(k_val)]
+                    X_tr_k, X_va_k = X_tr_f[:, cols], X_va_f[:, cols]
+
+                est = clone(base_clf).set_params(**short_p)
+                est.fit(X_tr_k, fd["y_itr"])
+                if len(np.unique(fd["y_iva"])) == 2:
+                    prob = est.predict_proba(X_va_k)[:, 1]
+                    fold_scores.append(float(roc_auc_score(fd["y_iva"], prob)))
+
+            mean_auc = float(np.mean(fold_scores)) if fold_scores else -np.inf
+            if mean_auc > best_score:
+                best_score = mean_auc
+                best_params = {"sel__k": k_val, **clf_p}
+
+    best_pipe = clone(pipe).set_params(**best_params)
+    best_pipe.fit(X_tr, y_tr)
+    return best_pipe, best_params
+
+
 def _compute_feature_importance(
     best_pipe: Pipeline,
     eval_X: np.ndarray,
@@ -279,21 +375,21 @@ def _compute_feature_importance(
     seed: int,
     n_jobs: int,
 ) -> tuple[pd.DataFrame, str]:
-    """Compute feature attribution via optional SHAP or scikit-learn permutation importance."""
+    """Compute feature attribution via optional SHAP or exact active-feature permutation importance."""
+    pre_pipe = Pipeline(best_pipe.steps[:-1])
+    clf = best_pipe.steps[-1][1]
+    X_trans = pre_pipe.transform(eval_X)
+    active_idx = np.arange(len(feature_names))
+    if "vt" in pre_pipe.named_steps:
+        active_idx = active_idx[pre_pipe.named_steps["vt"].get_support()]
+    if "sel" in pre_pipe.named_steps:
+        active_idx = active_idx[pre_pipe.named_steps["sel"].get_support()]
+
     if importance_method in ("auto", "shap"):
         try:
             import shap
 
-            # Transform through preprocessing steps up to classifier
-            pre_pipe = Pipeline(best_pipe.steps[:-1])
-            clf = best_pipe.steps[-1][1]
-            X_trans = pre_pipe.transform(eval_X)
-            # Recover surviving feature names through VarianceThreshold & SelectKBest
-            sel_names = np.array(feature_names)
-            if "vt" in pre_pipe.named_steps:
-                sel_names = sel_names[pre_pipe.named_steps["vt"].get_support()]
-            if "sel" in pre_pipe.named_steps:
-                sel_names = sel_names[pre_pipe.named_steps["sel"].get_support()]
+            sel_names = np.array(feature_names)[active_idx]
             explainer = shap.Explainer(clf, X_trans)
             sv = explainer(X_trans)
             vals = np.asarray(sv.values)
@@ -312,16 +408,6 @@ def _compute_feature_importance(
         except Exception:
             if importance_method == "shap":
                 raise
-
-    # Exact active-feature permutation importance: unselected features have mathematically 0 importance.
-    pre_pipe = Pipeline(best_pipe.steps[:-1])
-    clf = best_pipe.steps[-1][1]
-    X_trans = pre_pipe.transform(eval_X)
-    active_idx = np.arange(len(feature_names))
-    if "vt" in pre_pipe.named_steps:
-        active_idx = active_idx[pre_pipe.named_steps["vt"].get_support()]
-    if "sel" in pre_pipe.named_steps:
-        active_idx = active_idx[pre_pipe.named_steps["sel"].get_support()]
 
     pi = permutation_importance(
         clf, X_trans, eval_y, scoring="roc_auc", n_repeats=15, random_state=seed, n_jobs=n_jobs
@@ -357,7 +443,7 @@ def run_nested_cv_classification_benchmark(
     n_jobs: int | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Strict anti-leakage Nested CV benchmark with DeLong 95% CI & P-values, Calibration, DCA & SHAP/Permutation.
+    """Strict anti-leakage fold-cached Nested CV benchmark with DeLong 95% CI & P-values, Calibration & DCA.
 
     All imputation, variance filtering, scaling, feature selection, and hyperparameter tuning happen
     strictly inside each training split—never touching the outer validation fold or external cohort.
@@ -366,8 +452,9 @@ def run_nested_cv_classification_benchmark(
     y_arr = np.asarray(y, dtype=int)
     feature_names = list(X.columns)
 
-    # Avoid multiprocessing spawn overhead on small matrices; scale out automatically on large cohorts
-    eff_jobs = n_jobs if n_jobs is not None else (-1 if (X_arr.shape[0] >= 300 or X_arr.shape[1] >= 500) else 1)
+    is_large = X_arr.shape[0] >= 300 or X_arr.shape[1] >= 500
+    eff_jobs = n_jobs if n_jobs is not None else (-1 if is_large else 1)
+    rf_jobs = eff_jobs
 
     min_class = int(min(np.sum(y_arr == 0), np.sum(y_arr == 1)))
     n_outer = min(outer_folds, min_class)
@@ -376,12 +463,24 @@ def run_nested_cv_classification_benchmark(
         raise ValueError("Need at least 2 observations per class for nested CV.")
 
     outer_cv = StratifiedKFold(n_splits=n_outer, shuffle=True, random_state=seed)
+    outer_splits = list(outer_cv.split(X_arr, y_arr))
     specs = _default_model_specs(
         X_arr.shape[1],
         seed=seed,
         class_weight=class_weight,
         include_optional_models=include_optional_models,
+        rf_jobs=rf_jobs,
     )
+
+    # Build shared leak-free inner caches ONCE per outer split + ONCE for full training cohort
+    outer_inner_caches = []
+    for tr_idx, _ in outer_splits:
+        inner_cv = StratifiedKFold(n_splits=n_inner, shuffle=True, random_state=seed)
+        in_splits = list(inner_cv.split(X_arr[tr_idx], y_arr[tr_idx]))
+        outer_inner_caches.append(_prepare_leakfree_inner_cache(X_arr[tr_idx], y_arr[tr_idx], in_splits))
+
+    full_inner_cv = StratifiedKFold(n_splits=n_inner, shuffle=True, random_state=seed)
+    full_inner_cache = _prepare_leakfree_inner_cache(X_arr, y_arr, list(full_inner_cv.split(X_arr, y_arr)))
 
     summary_rows: list[dict[str, Any]] = []
     oof_probs: dict[str, np.ndarray] = {}
@@ -395,18 +494,11 @@ def run_nested_cv_classification_benchmark(
         oof = np.zeros(len(y_arr), dtype=float)
         fold_aucs: list[float] = []
 
-        for tr_idx, va_idx in outer_cv.split(X_arr, y_arr):
-            inner_cv = StratifiedKFold(n_splits=n_inner, shuffle=True, random_state=seed)
-            gs = GridSearchCV(
-                estimator=clone(pipe),
-                param_grid=param_grid,
-                scoring="roc_auc",
-                cv=inner_cv,
-                n_jobs=eff_jobs,
-                refit=True,
+        for (tr_idx, va_idx), in_cache in zip(outer_splits, outer_inner_caches, strict=True):
+            fitted_fold, _ = _tune_and_refit_with_cache(
+                pipe, param_grid, in_cache, X_arr[tr_idx], y_arr[tr_idx]
             )
-            gs.fit(X_arr[tr_idx], y_arr[tr_idx])
-            prob_va = gs.predict_proba(X_arr[va_idx])[:, 1]
+            prob_va = fitted_fold.predict_proba(X_arr[va_idx])[:, 1]
             oof[va_idx] = prob_va
             if len(np.unique(y_arr[va_idx])) == 2:
                 fold_aucs.append(float(roc_auc_score(y_arr[va_idx], prob_va)))
@@ -416,20 +508,14 @@ def run_nested_cv_classification_benchmark(
         oof_ap = float(average_precision_score(y_arr, oof))
         brier = float(brier_score_loss(y_arr, oof))
 
-        final_gs = GridSearchCV(
-            estimator=clone(pipe),
-            param_grid=param_grid,
-            scoring="roc_auc",
-            cv=StratifiedKFold(n_splits=n_inner, shuffle=True, random_state=seed),
-            n_jobs=eff_jobs,
-            refit=True,
+        final_pipe, final_best_params = _tune_and_refit_with_cache(
+            pipe, param_grid, full_inner_cache, X_arr, y_arr
         )
-        final_gs.fit(X_arr, y_arr)
 
         ext_auc = np.nan
         ext_brier = np.nan
         if external_X is not None and external_y is not None:
-            ext_prob = final_gs.predict_proba(external_X[feature_names].to_numpy(dtype=float))[:, 1]
+            ext_prob = final_pipe.predict_proba(external_X[feature_names].to_numpy(dtype=float))[:, 1]
             ext_y_arr = np.asarray(external_y, dtype=int)
             ext_auc = float(roc_auc_score(ext_y_arr, ext_prob))
             ext_brier = float(brier_score_loss(ext_y_arr, ext_prob))
@@ -453,16 +539,15 @@ def run_nested_cv_classification_benchmark(
                 "oof_brier": brier,
                 "external_roc_auc": ext_auc,
                 "external_brier": ext_brier,
-                "best_params": str(final_gs.best_params_),
+                "best_params": str(final_best_params),
             }
         )
 
         if oof_auc > best_auc:
             best_auc = oof_auc
             best_model_name = name
-            best_fitted_pipe = final_gs.best_estimator_
+            best_fitted_pipe = final_pipe
 
-    # Correlated DeLong comparison of every model against the best model
     for row in summary_rows:
         m = row["model"]
         if m == best_model_name:
@@ -499,9 +584,10 @@ def run_survival_cv_benchmark(
     penalizers: tuple[float, ...] = (0.01, 0.1, 1.0, 5.0),
     n_folds: int = 5,
     external_df: pd.DataFrame | None = None,
+    n_boot_ci: int = 200,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Strict anti-leakage K-fold CV penalized CoxPH prognostic benchmark."""
+    """Strict anti-leakage K-fold CV penalized CoxPH prognostic benchmark with bootstrap 95% C-index CI."""
     sub = df[[time_col, event_col] + feature_cols].dropna().copy()
     sub = sub[sub[time_col] > 0].reset_index(drop=True)
     kf = KFold(n_splits=min(n_folds, len(sub) // 10), shuffle=True, random_state=seed)
@@ -532,6 +618,18 @@ def run_survival_cv_benchmark(
             best_pen = pen
             oof_best = oof_risk
 
+    # Bootstrap 95% CI on out-of-fold C-index
+    rng = np.random.default_rng(seed + 19)
+    t_arr = sub[time_col].to_numpy(dtype=float)
+    e_arr = sub[event_col].to_numpy(dtype=int)
+    boot_cs: list[float] = []
+    for _ in range(n_boot_ci):
+        idx = rng.integers(0, len(sub), size=len(sub))
+        if np.sum(e_arr[idx]) >= 3:
+            boot_cs.append(float(concordance_index(t_arr[idx], -oof_best[idx], e_arr[idx])))
+    ci_low = float(np.percentile(boot_cs, 2.5)) if boot_cs else np.nan
+    ci_high = float(np.percentile(boot_cs, 97.5)) if boot_cs else np.nan
+
     ext_c = np.nan
     if external_df is not None:
         ext = external_df[[time_col, event_col] + feature_cols].dropna().copy()
@@ -550,6 +648,8 @@ def run_survival_cv_benchmark(
         "cv_table": pd.DataFrame(rows).sort_values("oof_c_index", ascending=False).reset_index(drop=True),
         "best_penalizer": float(best_pen),
         "oof_c_index": float(best_c),
+        "oof_c_index_ci_low": ci_low,
+        "oof_c_index_ci_high": ci_high,
         "external_c_index": ext_c,
         "oof_risk_scores": oof_best,
     }

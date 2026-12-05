@@ -1,7 +1,7 @@
 # Reproducible Python + R Dual-Stack Container for bioaudit-kit
-# Build:  docker build -t bioaudit-kit:0.4.0 .
-# Check:  docker run --rm bioaudit-kit:0.4.0 env-check
-# Demo:   docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.4.0 demo --out /work/out --run-r
+# Build:  docker build -t bioaudit-kit:0.5.0 .
+# Check:  docker run --rm bioaudit-kit:0.5.0 env-check
+# Demo:   docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.5.0 demo --out /work/out --run-r
 
 FROM rocker/r-ver:4.4.1
 

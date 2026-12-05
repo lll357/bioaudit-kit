@@ -11,8 +11,9 @@ import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from lifelines import CoxPHFitter, KaplanMeierFitter
-from lifelines.statistics import logrank_test
+from lifelines.statistics import logrank_test, proportional_hazard_test
 from scipy import optimize, special, stats
+from sklearn.decomposition import PCA
 from sklearn.metrics import roc_auc_score
 
 
@@ -677,6 +678,21 @@ def audit_stepwise_cox(
         hr = float(np.exp(cph.params_[target_col]))
         cil, cih = np.exp(cph.confidence_intervals_.loc[target_col].values)
         pv = float(cph.summary.loc[target_col, "p"])
+
+        # Schoenfeld proportional hazards assumption check
+        target_ph_p = np.nan
+        min_ph_p = np.nan
+        try:
+            ph_res = proportional_hazard_test(cph, dc, time_transform="rank")
+            ph_sum = ph_res.summary
+            if target_col in ph_sum.index:
+                target_ph_p = float(ph_sum.loc[target_col, "p"])
+            valid_ph = ph_sum["p"].dropna()
+            if not valid_ph.empty:
+                min_ph_p = float(valid_ph.min())
+        except Exception:
+            pass
+
         rows.append(
             {
                 "tier": tname,
@@ -687,6 +703,9 @@ def audit_stepwise_cox(
                 "ci_high": float(cih),
                 "p_val": pv,
                 "concordance": float(cph.concordance_index_),
+                "target_ph_p": target_ph_p,
+                "min_ph_p": min_ph_p,
+                "ph_violation_flag": bool(np.isfinite(target_ph_p) and target_ph_p < 0.05),
             }
         )
     return pd.DataFrame(rows)
@@ -717,4 +736,177 @@ def audit_km_logrank(
         "median_low": float(km_l.median_survival_time_) if np.isfinite(km_l.median_survival_time_) else np.nan,
         "logrank_p": float(lr.p_value),
         "logrank_stat": float(lr.test_statistic),
+    }
+
+
+def _rmst_greenwood(times: np.ndarray, events: np.ndarray, tau: float) -> tuple[float, float]:
+    """Exact Kaplan-Meier RMST up to horizon `tau` and Greenwood variance (Uno et al. 2014 / Klein & Moeschberger)."""
+    t = np.asarray(times, dtype=float)
+    e = np.asarray(events, dtype=int)
+    event_times = np.sort(np.unique(t[(e == 1) & (t <= tau)]))
+    if len(event_times) == 0:
+        return float(tau), 0.0
+
+    # Step survival function S(t) evaluated at each event time t_j
+    s_vals = np.empty(len(event_times), dtype=float)
+    d_vals = np.empty(len(event_times), dtype=float)
+    y_vals = np.empty(len(event_times), dtype=float)
+    s_cur = 1.0
+    for j, tj in enumerate(event_times):
+        n_risk = float(np.sum(t >= tj))
+        n_ev = float(np.sum((t == tj) & (e == 1)))
+        s_cur = s_cur * (1.0 - n_ev / n_risk) if n_risk > 0 else s_cur
+        s_vals[j] = s_cur
+        d_vals[j] = n_ev
+        y_vals[j] = n_risk
+
+    # Integrate step function from 0 to tau: [0, t_1), [t_1, t_2), ..., [t_D, tau]
+    knots = np.concatenate([[0.0], event_times, [float(tau)]])
+    heights = np.concatenate([[1.0], s_vals])
+    dt = np.diff(knots)
+    seg_areas = heights * dt
+    rmst = float(np.sum(seg_areas))
+
+    # Remaining area A_j = integral from t_j to tau of S(u) du (matches R survival::survfit rmean SE)
+    rem_areas = np.cumsum(seg_areas[1:][::-1])[::-1]
+    denom = y_vals * (y_vals - d_vals)
+    valid = denom > 0
+    var_rmst = float(np.sum((rem_areas[valid] ** 2) * d_vals[valid] / denom[valid]))
+    return rmst, var_rmst
+
+
+def audit_rmst_difference(
+    df: pd.DataFrame,
+    time_col: str,
+    event_col: str,
+    target_col: str,
+    tau: float | None = None,
+    quantile_cut: float = 0.5,
+) -> dict[str, Any]:
+    """Non-parametric Restricted Mean Survival Time (RMST) difference (High - Low) with Greenwood 95% CI.
+
+    Valid even when Kaplan-Meier curves cross or the Cox proportional hazards assumption is violated.
+    """
+    sub = df[[time_col, event_col, target_col]].dropna().copy()
+    sub = sub[sub[time_col] > 0]
+    cutoff = float(sub[target_col].quantile(quantile_cut))
+    high = sub[sub[target_col] >= cutoff]
+    low = sub[sub[target_col] < cutoff]
+    if len(high) < 3 or len(low) < 3:
+        raise ValueError("Need at least 3 observations in both high and low groups for RMST.")
+
+    max_common = min(float(high[time_col].max()), float(low[time_col].max()))
+    eff_tau = float(tau) if tau is not None else max_common
+    if eff_tau <= 0:
+        raise ValueError("RMST truncation horizon tau must be positive.")
+
+    rmst_h, var_h = _rmst_greenwood(high[time_col].to_numpy(), high[event_col].to_numpy(), eff_tau)
+    rmst_l, var_l = _rmst_greenwood(low[time_col].to_numpy(), low[event_col].to_numpy(), eff_tau)
+    diff = rmst_h - rmst_l
+    se_diff = math.sqrt(max(0.0, var_h + var_l))
+    z = diff / se_diff if se_diff > 0 else 0.0
+    p_val = float(2.0 * stats.norm.sf(abs(z))) if se_diff > 0 else 1.0
+    return {
+        "tau": eff_tau,
+        "cutoff": cutoff,
+        "n_high": int(len(high)),
+        "n_low": int(len(low)),
+        "rmst_high": rmst_h,
+        "rmst_high_se": math.sqrt(max(0.0, var_h)),
+        "rmst_low": rmst_l,
+        "rmst_low_se": math.sqrt(max(0.0, var_l)),
+        "rmst_diff": diff,
+        "rmst_diff_se": se_diff,
+        "ci_low": float(diff - 1.96 * se_diff),
+        "ci_high": float(diff + 1.96 * se_diff),
+        "z": float(z),
+        "p_val": p_val,
+    }
+
+
+def audit_batch_pca_association(
+    expr_genes_by_samples: pd.DataFrame,
+    meta_df: pd.DataFrame,
+    sample_col: str,
+    batch_col: str,
+    group_col: str | None = None,
+    n_pcs: int = 5,
+    top_var_genes: int = 2000,
+) -> dict[str, Any]:
+    """Audit batch effects via PCA variance-explained R² and batch-vs-group confounding contingency test."""
+    meta = meta_df.copy()
+    meta[sample_col] = meta[sample_col].astype(str)
+    expr = expr_genes_by_samples.copy()
+    expr.columns = expr.columns.astype(str)
+    common = [s for s in meta[sample_col] if s in expr.columns]
+    if len(common) < 6:
+        raise ValueError(f"Need at least 6 matched samples for batch PCA audit; found {len(common)}.")
+
+    meta_sub = meta.set_index(sample_col).loc[common]
+    mat = expr[common].to_numpy(dtype=float)
+    # Keep finite top variable genes
+    row_ok = np.all(np.isfinite(mat), axis=1)
+    mat = mat[row_ok]
+    row_var = np.var(mat, axis=1, ddof=1)
+    keep_var = row_var > 1e-12
+    mat = mat[keep_var]
+    row_var = row_var[keep_var]
+    if mat.shape[0] > top_var_genes:
+        top_idx = np.argsort(-row_var)[:top_var_genes]
+        mat = mat[top_idx]
+
+    # Z-score genes across samples -> samples x genes
+    X = mat.T
+    X = (X - np.mean(X, axis=0, keepdims=True)) / np.maximum(np.std(X, axis=0, ddof=1, keepdims=True), 1e-12)
+    k = max(2, min(n_pcs, X.shape[0] - 1, X.shape[1]))
+    pca = PCA(n_components=k, random_state=42)
+    pcs = pca.fit_transform(X)
+
+    def _eta_sq_and_kw(pc_vec: np.ndarray, labels: pd.Series) -> tuple[float, float]:
+        grps = [pc_vec[labels.values == lv] for lv in pd.unique(labels) if np.sum(labels.values == lv) >= 2]
+        if len(grps) < 2:
+            return 0.0, 1.0
+        grand = float(np.mean(pc_vec))
+        ss_tot = float(np.sum((pc_vec - grand) ** 2))
+        ss_bet = float(sum(len(g) * (float(np.mean(g)) - grand) ** 2 for g in grps))
+        eta2 = ss_bet / ss_tot if ss_tot > 0 else 0.0
+        kw_p = float(stats.kruskal(*grps).pvalue)
+        return eta2, kw_p
+
+    batch_s = meta_sub[batch_col].astype(str)
+    group_s = meta_sub[group_col].astype(str) if (group_col and group_col in meta_sub.columns) else None
+
+    pc_rows = []
+    for i in range(k):
+        b_r2, b_p = _eta_sq_and_kw(pcs[:, i], batch_s)
+        row: dict[str, Any] = {
+            "pc": f"PC{i + 1}",
+            "var_explained_pct": float(pca.explained_variance_ratio_[i] * 100.0),
+            "batch_r2": b_r2,
+            "batch_kw_p": b_p,
+        }
+        if group_s is not None:
+            g_r2, g_p = _eta_sq_and_kw(pcs[:, i], group_s)
+            row["group_r2"] = g_r2
+            row["group_kw_p"] = g_p
+        pc_rows.append(row)
+
+    pc_df = pd.DataFrame(pc_rows)
+    # Batch x Group independence test (detects fatal confounded experimental designs)
+    confound_p = np.nan
+    if group_s is not None and batch_s.nunique() >= 2 and group_s.nunique() >= 2:
+        ct = pd.crosstab(batch_s, group_s)
+        if ct.shape == (2, 2):
+            _, confound_p = stats.fisher_exact(ct.to_numpy())
+        else:
+            _, confound_p, _, _ = stats.chi2_contingency(ct.to_numpy())
+
+    pc1_batch_dom = bool(pc_df.iloc[0]["batch_r2"] > 0.25 and pc_df.iloc[0]["batch_kw_p"] < 0.05)
+    return {
+        "n_samples": int(len(common)),
+        "n_batches": int(batch_s.nunique()),
+        "pc_table": pc_df,
+        "batch_dominates_pc1": pc1_batch_dom,
+        "batch_group_confound_p": float(confound_p) if np.isfinite(confound_p) else np.nan,
+        "confounded_design_flag": bool(np.isfinite(confound_p) and confound_p < 0.05),
     }

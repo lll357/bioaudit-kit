@@ -1,11 +1,13 @@
 """bioaudit-kit: Reviewer-grade reproducible Python + R multi-omics audit engine."""
 
 from .clinical_stats import (
+    audit_batch_pca_association,
     audit_km_logrank,
     audit_longitudinal_lmm,
     audit_loo_sensitivity,
     audit_paired_confounders,
     audit_response_ancova_ladder,
+    audit_rmst_difference,
     audit_stepwise_cox,
     hedges_g_paired,
     hedges_g_unpaired,
@@ -18,6 +20,12 @@ from .gates import (
     audit_positive_controls,
     block_duplicate_cohorts,
 )
+from .geo_io import (
+    collapse_probes_to_genes,
+    fetch_gpl_annotation,
+    parse_geo_series_matrix,
+    parse_gpl_annotation,
+)
 from .mendelian import (
     harmonize_mr_instruments,
     harmonize_two_sample_gwas,
@@ -27,8 +35,10 @@ from .mendelian import (
 )
 from .ml_benchmark import delong_roc_ci, delong_roc_test
 from .provenance import ProvenanceTracker
+from .reporting import build_executive_briefing, build_html_audit_dashboard
+from .tme_drug import deconvolve_bulk_tme
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -47,6 +57,13 @@ __all__ = [
     "random_effects_meta",
     "audit_stepwise_cox",
     "audit_km_logrank",
+    "audit_rmst_difference",
+    "audit_batch_pca_association",
+    "parse_geo_series_matrix",
+    "parse_gpl_annotation",
+    "fetch_gpl_annotation",
+    "collapse_probes_to_genes",
+    "deconvolve_bulk_tme",
     "harmonize_mr_instruments",
     "harmonize_two_sample_gwas",
     "run_two_sample_mr",
@@ -54,4 +71,6 @@ __all__ = [
     "mr_presso_outlier_test",
     "delong_roc_ci",
     "delong_roc_test",
+    "build_executive_briefing",
+    "build_html_audit_dashboard",
 ]

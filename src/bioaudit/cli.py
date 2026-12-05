@@ -17,11 +17,13 @@ from .clinical_stats import (
     audit_loo_sensitivity,
     audit_paired_confounders,
     audit_response_ancova_ladder,
+    audit_rmst_difference,
     audit_stepwise_cox,
     hedges_g_paired,
     hedges_g_unpaired,
     random_effects_meta,
 )
+from .datasets import EXTENDED_ONCOLOGY_GENESETS, EXTENDED_TF_REGULONS
 from .docking import (
     fetch_pubchem_sdf,
     fetch_rcsb_pdb,
@@ -38,6 +40,12 @@ from .gates import (
     audit_metadata_columns,
     block_duplicate_cohorts,
 )
+from .geo_io import (
+    collapse_probes_to_genes,
+    fetch_gpl_annotation,
+    parse_geo_series_matrix,
+    parse_gpl_annotation,
+)
 from .mendelian import (
     harmonize_mr_instruments,
     harmonize_two_sample_gwas,
@@ -48,9 +56,11 @@ from .ml_benchmark import run_nested_cv_classification_benchmark, run_survival_c
 from .pathway import preranked_gsea, ssgsea_score, ulm_activity
 from .plotting import (
     plot_ancova_meta_comparison,
+    plot_km_publication,
     plot_lr_bubble,
     plot_ml_evaluation_panel,
     plot_tme_drug_lollipop,
+    plot_volcano_publication,
 )
 from .provenance import ProvenanceTracker, collect_python_packages
 from .r_bridge import get_r_environment_info, run_r_limma_gsva
@@ -71,6 +81,7 @@ from .synthetic import (
 from .tme_drug import (
     correlate_target_with_drugs,
     correlate_target_with_tme,
+    deconvolve_bulk_tme,
     predict_drug_sensitivity_ridge,
     score_tme_microenvironment,
 )
@@ -197,6 +208,16 @@ def cmd_demo(args: argparse.Namespace) -> int:
         tissue_cols=("FABP4", "PECAM1", "EPCAM", "PTPRC"),
     )
     cox_drv.to_csv(tbl_dir / "stepwise_cox_driver.csv", index=False)
+    rmst_drv = audit_rmst_difference(df_surv, "time_months", "event", "DRIVER")
+    fig5_km = plot_km_publication(
+        df_surv,
+        "time_months",
+        "event",
+        "DRIVER",
+        fig_dir / "fig5_km_survival_driver.png",
+        title="Kaplan-Meier Survival & RMST Audit (DRIVER)",
+        rmst_diff=rmst_drv,
+    )
 
     # 3. Pathway, TF Activity, TME & Ridge Drug Sensitivity
     bulk = generate_bulk_omics_and_gdsc(seed=args.seed)
@@ -285,15 +306,15 @@ def cmd_demo(args: argparse.Namespace) -> int:
         )
         tracker.log_r_session(r_res["session_info"])
 
-    # 7. Save Provenance, Auto-Methods Draft, and Executive Briefing (MD + DOCX)
+    # 7. Save Provenance, Auto-Methods Draft, and Executive Briefing (MD + DOCX + Self-Contained HTML)
     tracker.save_json(out / "provenance.json")
     tracker.save_methods_draft(out / "METHODS_DRAFT.md")
     build_executive_briefing(
         study_title="bioaudit-kit Reproducible Multi-Omics Audit Report (Public Synthetic Demo)",
         verdicts=verdicts,
         summary_tables={
-            "2. Stepwise Cox Confounder Ladder (DRIVER)": cox_drv,
-            "3. Anti-Leakage Nested-CV ML Benchmark": ml_res["summary"],
+            "2. Stepwise Cox Confounder Ladder + PH Audit (DRIVER)": cox_drv,
+            "3. Anti-Leakage Nested-CV ML Benchmark (with DeLong CI)": ml_res["summary"],
             "4. Single-Cell Donor Pseudobulk (DRIVER)": pb_drv,
         },
         figure_paths=[
@@ -301,9 +322,12 @@ def cmd_demo(args: argparse.Namespace) -> int:
             ("Figure 2. TME Microenvironment & Predicted Drug IC50", fig2),
             ("Figure 3. Single-Cell Ligand-Receptor Communication", fig3),
             ("Figure 4. Anti-Leakage ML ROC, Calibration & DCA", fig4),
+            ("Figure 5. Kaplan-Meier Survival Curve & RMST Audit", fig5_km),
         ],
         out_md=out / "AUDIT_REPORT.md",
         out_docx=out / "AUDIT_REPORT.docx",
+        out_html=out / "AUDIT_REPORT.html",
+        provenance=tracker.to_dict(),
     )
     print(f"OK: Demo complete -> {out.resolve()}")
     return 0
@@ -622,6 +646,241 @@ def cmd_dock(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_geo_audit(args: argparse.Namespace) -> int:
+    """End-to-end real GEO series_matrix audit: parse -> probe collapse -> Gates -> DE/Volcano -> TME/NNLS -> HTML/DOCX."""
+    from scipy import stats as scipy_stats
+    from statsmodels.stats.multitest import multipletests
+
+    geo_path = Path(args.matrix)
+    parsed = parse_geo_series_matrix(geo_path)
+    pheno = parsed["pheno"]
+
+    if args.inspect_only:
+        col_summary = {
+            c: {str(k): int(v) for k, v in pheno[c].value_counts(dropna=False).head(8).items()}
+            for c in pheno.columns
+            if c != "sample_id"
+        }
+        payload = {
+            "series_id": parsed["series_id"],
+            "platform_id": parsed["platform_id"],
+            "title": parsed["title"],
+            "n_probes": int(parsed["expr_probes"].shape[0]),
+            "n_samples": int(parsed["expr_probes"].shape[1]),
+            "phenotype_columns": col_summary,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    for req_arg in ("target", "group_col", "case", "ctrl"):
+        if not getattr(args, req_arg, None):
+            raise ValueError(f"--{req_arg.replace('_', '-')} is required unless --inspect-only is set.")
+
+    out = Path(args.out)
+    tbl_dir = out / "01_tables"
+    fig_dir = out / "02_figures"
+    tbl_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
+
+    tracker = ProvenanceTracker(study_name=f"GEO_Audit_{parsed['series_id']}_{args.target}", seed=args.seed)
+    tracker.register_input("geo_series_matrix", geo_path)
+
+    # Gate 0: exact phenotype column audit
+    col_audit = audit_metadata_columns(pheno, ["sample_id", args.group_col])
+    pheno.to_csv(tbl_dir / "parsed_geo_phenotype.csv", index=False)
+
+    # Probe collapse (GPL file or auto-download from NCBI)
+    expr_probes = parsed["expr_probes"]
+    collapse_qc: dict[str, Any] = {"method": "none_gene_level_input", "n_genes_out": int(expr_probes.shape[0])}
+    if args.gpl or args.auto_gpl:
+        gpl_path = Path(args.gpl) if args.gpl else fetch_gpl_annotation(parsed["platform_id"])
+        p2g = parse_gpl_annotation(gpl_path)
+        expr_genes, collapse_qc = collapse_probes_to_genes(
+            expr_probes, p2g, method=args.collapse_method, drop_multimapped=True
+        )
+        tracker.log_params(
+            "probe_collapse",
+            {
+                "platform_id": parsed["platform_id"],
+                "method": collapse_qc["method"],
+                "n_probes_in": collapse_qc["n_probes_in"],
+                "n_multimapped_dropped": collapse_qc["n_multimapped_dropped"],
+                "n_genes_out": collapse_qc["n_genes_out"],
+                "target_probe": collapse_qc["selected_probes"].get(args.target),
+            },
+        )
+    else:
+        expr_genes = expr_probes
+
+    # Filter to exact Case vs Control labels
+    mask_grp = pheno[args.group_col].astype(str).isin([args.case, args.ctrl])
+    tracker.log_prisma_step(
+        "GEO Group Filter",
+        len(pheno),
+        int(mask_grp.sum()),
+        f"{args.group_col} in {{{args.case}, {args.ctrl}}}",
+    )
+    meta_sub = pheno.loc[mask_grp].reset_index(drop=True)
+    common = [s for s in meta_sub["sample_id"].astype(str) if s in expr_genes.columns]
+    meta_sub = meta_sub.set_index("sample_id").loc[common].reset_index()
+    expr_sub = expr_genes[common]
+
+    # Gate 2: matrix scale audit
+    scale_info = audit_matrix_scale(expr_sub.to_numpy(dtype=float))
+    if scale_info["hard_stop"]:
+        raise ValueError(f"Gate 2 HARD STOP on {parsed['series_id']}: {scale_info}")
+    if scale_info["status"] == "linear_needs_log2":
+        expr_sub = np.log2(np.maximum(expr_sub, 0.0) + 1.0)
+        tracker.add_note("Applied log2(x + 1) after Gate 2 detected linear expression scale.")
+
+    if args.target not in expr_sub.index:
+        raise KeyError(f"Target gene '{args.target}' not found after probe collapse ({len(expr_sub)} genes).")
+
+    case_ids = meta_sub.loc[meta_sub[args.group_col].astype(str) == args.case, "sample_id"].tolist()
+    ctrl_ids = meta_sub.loc[meta_sub[args.group_col].astype(str) == args.ctrl, "sample_id"].tolist()
+    case_mat = expr_sub[case_ids].to_numpy(dtype=float)
+    ctrl_mat = expr_sub[ctrl_ids].to_numpy(dtype=float)
+
+    # Vectorized whole-transcriptome Welch t-test (guards near-constant probes against cancellation warnings)
+    logfc = np.nanmean(case_mat, axis=1) - np.nanmean(ctrl_mat, axis=1)
+    var_sum = np.nanvar(case_mat, axis=1, ddof=1) + np.nanvar(ctrl_mat, axis=1, ddof=1)
+    valid_var = np.isfinite(var_sum) & (var_sum > 1e-10)
+    t_pvals = np.ones(len(expr_sub), dtype=float)
+    if np.any(valid_var):
+        _, pv_valid = scipy_stats.ttest_ind(
+            case_mat[valid_var], ctrl_mat[valid_var], axis=1, equal_var=False, nan_policy="omit"
+        )
+        t_pvals[valid_var] = np.where(np.isfinite(pv_valid), np.clip(pv_valid, 1e-300, 1.0), 1.0)
+    fdr_vals = multipletests(t_pvals, method="fdr_bh")[1]
+    de_df = (
+        pd.DataFrame({"gene": expr_sub.index.astype(str), "logFC": logfc, "P.Value": t_pvals, "adj.P.Val": fdr_vals})
+        .sort_values("P.Value")
+        .reset_index(drop=True)
+    )
+    de_df.to_csv(tbl_dir / "differential_expression.csv", index=False)
+
+    t_case = expr_sub.loc[args.target, case_ids].to_numpy(dtype=float)
+    t_ctrl = expr_sub.loc[args.target, ctrl_ids].to_numpy(dtype=float)
+    mw_p = float(scipy_stats.mannwhitneyu(t_case, t_ctrl).pvalue)
+    g_info = hedges_g_unpaired(t_case, t_ctrl)
+    loo_info = audit_loo_sensitivity(t_ctrl, t_case, paired=False)
+
+    target_row = {
+        "series_id": parsed["series_id"],
+        "platform_id": parsed["platform_id"],
+        "target": args.target,
+        "selected_probe": collapse_qc.get("selected_probes", {}).get(args.target, "N/A"),
+        "case_label": args.case,
+        "ctrl_label": args.ctrl,
+        "n_case": len(t_case),
+        "n_ctrl": len(t_ctrl),
+        "case_mean": float(np.nanmean(t_case)),
+        "ctrl_mean": float(np.nanmean(t_ctrl)),
+        "logFC": float(np.nanmean(t_case) - np.nanmean(t_ctrl)),
+        "mannwhitney_p": mw_p,
+        "hedges_g": g_info["g"],
+        "hedges_g_ci_low": g_info["ci_low"],
+        "hedges_g_ci_high": g_info["ci_high"],
+        "loo_max_p": loo_info["loo_max_p"],
+        "loo_loses_sig": loo_info["loo_loses_sig"],
+        "matrix_scale_status": scale_info["status"],
+    }
+    target_df = pd.DataFrame([target_row])
+    target_df.to_csv(tbl_dir / "target_audit_summary.csv", index=False)
+    tracker.log_params("clinical_stats", {"gate0_columns": col_audit, "scale": scale_info["status"]})
+
+    fig_volc = plot_volcano_publication(
+        de_df,
+        fig_dir / "fig1_volcano.png",
+        highlight_genes=(args.target, "ESR1", "MKI67", "PGR", "FABP4"),
+        title=f"{parsed['series_id']} ({args.case} vs. {args.ctrl}) Differential Expression",
+    )
+    figures: list[tuple[str, Path]] = [("Figure 1. Whole-Transcriptome Differential Expression Volcano", fig_volc)]
+
+    # Extended ssGSEA (15 pathways), Extended ULM TF (10 TFs), TME & NNLS/SVR Bulk Deconvolution
+    tables: dict[str, pd.DataFrame] = {
+        "1. Target Gene Audit Summary": target_df,
+        "2. Top Differential Expression Hits": de_df.head(12),
+    }
+    try:
+        ss = ssgsea_score(expr_sub, EXTENDED_ONCOLOGY_GENESETS)
+        if not ss.empty:
+            ss.to_csv(tbl_dir / "ssgsea_extended_scores.csv")
+            tracker.log_params("pathway", {"n_pathways_ssgsea": int(ss.shape[0])})
+    except ValueError:
+        pass
+
+    try:
+        tf_net = pd.DataFrame(EXTENDED_TF_REGULONS, columns=["source", "target", "weight"])
+        tf_t, _ = ulm_activity(expr_sub, network=tf_net)
+        if not tf_t.empty:
+            tf_t.to_csv(tbl_dir / "ulm_tf_activity.csv")
+    except ValueError:
+        pass
+
+    tme = score_tme_microenvironment(expr_sub)
+    if not tme.empty:
+        tme.to_csv(tbl_dir / "tme_scores.csv")
+        tme_corr = correlate_target_with_tme(expr_sub.loc[args.target], tme)
+        tme_corr.to_csv(tbl_dir / "tme_target_corr.csv", index=False)
+        tables["3. Target vs. TME Lineage Spearman Audit"] = tme_corr
+
+    try:
+        deconv_props, deconv_qc = deconvolve_bulk_tme(
+            expr_sub, method=args.deconv_method, n_perm=50, seed=args.seed
+        )
+        deconv_props.to_csv(tbl_dir / f"tme_deconv_{args.deconv_method}_proportions.csv")
+        deconv_qc.to_csv(tbl_dir / f"tme_deconv_{args.deconv_method}_qc.csv", index=False)
+        tracker.log_params(
+            "tme_deconvolution",
+            {"method": args.deconv_method, "median_r": round(float(deconv_qc["pearson_r"].median()), 3)},
+        )
+    except ValueError:
+        pass
+
+    if args.run_ml:
+        y_bin = pd.Series((meta_sub[args.group_col].astype(str) == args.case).astype(int).values)
+        # Keep top 500 variable genes for fast leak-free ML screening on full transcriptomes
+        row_vars = expr_sub.var(axis=1, ddof=1)
+        top_g = row_vars.nlargest(min(500, len(row_vars))).index
+        ml_res = run_nested_cv_classification_benchmark(
+            expr_sub.loc[top_g].T, y_bin, outer_folds=5, inner_folds=3, seed=args.seed
+        )
+        ml_res["summary"].to_csv(tbl_dir / "ml_nested_cv_benchmark.csv", index=False)
+        tables["4. Anti-Leakage Nested-CV ML Benchmark"] = ml_res["summary"]
+        fig_ml = plot_ml_evaluation_panel(y_bin.to_numpy(), ml_res, fig_dir / "fig2_ml_roc_cal_dca.png")
+        figures.append(("Figure 2. Anti-Leakage ML ROC, Calibration & DCA", fig_ml))
+        tracker.log_params("ml_benchmark", {"best_classifier": ml_res["best_model"]})
+
+    if args.run_r:
+        r_res = run_r_limma_gsva(
+            expr_sub,
+            meta_sub,
+            group_col=args.group_col,
+            case_label=args.case,
+            ctrl_label=args.ctrl,
+            out_dir=out / "03_r_dual_stack",
+            gene_sets=EXTENDED_ONCOLOGY_GENESETS,
+            rscript=args.rscript,
+        )
+        tracker.log_r_session(r_res["session_info"])
+
+    tracker.save_json(out / "provenance.json")
+    tracker.save_methods_draft(out / "METHODS_DRAFT.md")
+    build_executive_briefing(
+        study_title=f"GEO Audit Dashboard — {parsed['series_id']} ({args.target})",
+        verdicts=[],
+        summary_tables=tables,
+        figure_paths=figures,
+        out_md=out / "AUDIT_REPORT.md",
+        out_docx=out / "AUDIT_REPORT.docx",
+        out_html=out / "AUDIT_REPORT.html",
+        provenance=tracker.to_dict(),
+    )
+    print(json.dumps(target_row, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_run_config(args: argparse.Namespace) -> int:
     """Execute a YAML-configured reproducible audit workflow (`bioaudit run config.yaml`)."""
     cfg_path = Path(args.config)
@@ -634,6 +893,57 @@ def cmd_run_config(args: argparse.Namespace) -> int:
     mode = str(cfg.get("mode", "synthetic_demo")).lower()
     out_dir = args.out or cfg.get("output_dir") or "./bioaudit_run_output"
     seed = int(cfg.get("seed", 42))
+
+    if mode == "pipeline":
+        stages = cfg.get("stages", [])
+        if not isinstance(stages, list) or not stages:
+            raise ValueError("YAML 'pipeline' mode requires a non-empty 'stages' list.")
+        root_out = Path(out_dir)
+        for s_idx, stage in enumerate(stages, start=1):
+            st_name = str(stage.get("name", f"stage_{s_idx}"))
+            st_cfg_path = root_out / f"_stage_{s_idx}_{st_name}.yaml"
+            root_out.mkdir(parents=True, exist_ok=True)
+            stage_copy = dict(stage)
+            stage_copy.setdefault("seed", seed)
+            stage_copy.setdefault("output_dir", str(root_out / f"{s_idx:02d}_{st_name}"))
+            st_cfg_path.write_text(yaml.safe_dump(stage_copy, sort_keys=False), encoding="utf-8")
+            sub_ns = argparse.Namespace(
+                config=str(st_cfg_path), out=None, skip_r=args.skip_r, rscript=args.rscript
+            )
+            rc = cmd_run_config(sub_ns)
+            if rc != 0:
+                return rc
+        return 0
+
+    if mode == "geo_audit":
+        g_cfg = cfg.get("geo", {})
+        base = cfg_path.parent
+        mat_raw = str(g_cfg["matrix"])
+        mat_p = str((base / mat_raw).resolve()) if not Path(mat_raw).is_absolute() else mat_raw
+        gpl_raw = g_cfg.get("gpl")
+        gpl_p = (
+            (str((base / gpl_raw).resolve()) if not Path(gpl_raw).is_absolute() else str(gpl_raw))
+            if gpl_raw
+            else None
+        )
+        ns = argparse.Namespace(
+            matrix=mat_p,
+            gpl=gpl_p,
+            auto_gpl=bool(g_cfg.get("auto_gpl", False)),
+            inspect_only=bool(g_cfg.get("inspect_only", False)),
+            target=g_cfg.get("target"),
+            group_col=g_cfg.get("group_col"),
+            case=g_cfg.get("case"),
+            ctrl=g_cfg.get("ctrl"),
+            collapse_method=str(g_cfg.get("collapse_method", "max_iqr")),
+            deconv_method=str(g_cfg.get("deconv_method", "nnls")),
+            run_ml=bool(cfg.get("ml_benchmark", {}).get("enabled", False)),
+            run_r=bool(cfg.get("r_dual_stack", {}).get("enabled", False)) and not args.skip_r,
+            rscript=args.rscript or cfg.get("r_dual_stack", {}).get("rscript"),
+            out=str(out_dir),
+            seed=seed,
+        )
+        return cmd_geo_audit(ns)
 
     if mode == "synthetic_demo":
         anc_cfg = cfg.get("ancova_ladder", {})
@@ -714,7 +1024,9 @@ def cmd_run_config(args: argparse.Namespace) -> int:
         )
         return cmd_dock(ns)
 
-    raise ValueError(f"Unsupported YAML mode '{mode}'. Use 'synthetic_demo', 'audit_csv', 'mr', or 'docking'.")
+    raise ValueError(
+        f"Unsupported YAML mode '{mode}'. Use 'synthetic_demo', 'audit_csv', 'geo_audit', 'mr', 'docking', or 'pipeline'."
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -788,6 +1100,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_dock.add_argument("--out", default="./docking_output", help="Output directory")
     p_dock.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     p_dock.set_defaults(func=cmd_dock)
+
+    p_geo = sub.add_parser("geo-audit", help="End-to-end real NCBI GEO series_matrix parser, probe collapse & audit")
+    p_geo.add_argument("--matrix", required=True, help="Path to GSE*_series_matrix.txt(.gz)")
+    p_geo.add_argument("--gpl", default=None, help="Optional local GPL annotation file (.annot.gz/.soft.gz/.txt)")
+    p_geo.add_argument("--auto-gpl", action="store_true", help="Auto-download and cache official NCBI GPL annotation")
+    p_geo.add_argument("--inspect-only", action="store_true", help="Print parsed GEO phenotype columns & counts (Gate 0 helper)")
+    p_geo.add_argument("--target", default=None, help="Target gene symbol to audit")
+    p_geo.add_argument("--group-col", default=None, help="Exact parsed phenotype column name (e.g. char_tissue)")
+    p_geo.add_argument("--case", default=None, help="Case group label")
+    p_geo.add_argument("--ctrl", default=None, help="Control group label")
+    p_geo.add_argument("--collapse-method", default="max_iqr", choices=["max_iqr", "max_mean", "max_var", "median"], help="Probe-to-gene collapse strategy")
+    p_geo.add_argument("--deconv-method", default="nnls", choices=["nnls", "svr"], help="Bulk TME deconvolution solver")
+    p_geo.add_argument("--run-ml", action="store_true", help="Run anti-leakage nested-CV ML benchmark")
+    p_geo.add_argument("--run-r", action="store_true", help="Also run native R limma/GSVA bridge")
+    p_geo.add_argument("--rscript", default=None, help="Optional explicit path to Rscript")
+    p_geo.add_argument("--out", default="./geo_audit_output", help="Output directory")
+    p_geo.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
+    p_geo.set_defaults(func=cmd_geo_audit)
 
     return p
 
