@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bioaudit-kit"
-version = "0.3.0"
+version = "0.4.0"
 description = "Reviewer-grade, reproducible Python + R multi-omics & clinical biostatistics audit engine."
 readme = "README.md"
 license = { text = "MIT" }
@@ -79,9 +79,16 @@ bioaudit = "bioaudit.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+bioaudit = ["r_scripts/*.R"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    "ignore:Starting with pandas version 4.0.*:Warning:lifelines",
+    "ignore:setDaemon\\(\\) is deprecated:DeprecationWarning:pymol",
+]
 
 [tool.ruff]
 line-length = 110

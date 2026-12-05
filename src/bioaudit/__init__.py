@@ -18,9 +18,17 @@ from .gates import (
     audit_positive_controls,
     block_duplicate_cohorts,
 )
+from .mendelian import (
+    harmonize_mr_instruments,
+    harmonize_two_sample_gwas,
+    mr_presso_outlier_test,
+    run_two_sample_mr,
+    steiger_directionality_test,
+)
+from .ml_benchmark import delong_roc_ci, delong_roc_test
 from .provenance import ProvenanceTracker
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -39,4 +47,11 @@ __all__ = [
     "random_effects_meta",
     "audit_stepwise_cox",
     "audit_km_logrank",
+    "harmonize_mr_instruments",
+    "harmonize_two_sample_gwas",
+    "run_two_sample_mr",
+    "steiger_directionality_test",
+    "mr_presso_outlier_test",
+    "delong_roc_ci",
+    "delong_roc_test",
 ]

@@ -1,5 +1,9 @@
+mode: "synthetic_demo"
 study_name: "Public_Synthetic_MultiOmics_Demo"
+output_dir: "./yaml_demo_output"
 seed: 42
+meta_analysis:
+  method: "reml"
 targets:
   primary: ["DRIVER"]
   bystander_control: ["BYSTANDER"]
@@ -17,6 +21,7 @@ ml_benchmark:
 r_dual_stack:
   enabled: true
   scripts:
-    - "r/run_limma_gsva.R"
-    - "r/run_seurat_cellchat.R"
-    - "r/run_oncopredict_bridge.R"
+    - "r_scripts/run_limma_gsva.R"
+    - "r_scripts/run_twosamplemr_bridge.R"
+    - "r_scripts/run_seurat_cellchat.R"
+    - "r_scripts/run_oncopredict_bridge.R"

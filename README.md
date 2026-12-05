@@ -17,15 +17,15 @@
 | :--- | :--- | :--- |
 | **Provenance & Methods** | `bioaudit.provenance` | Logs input SHA256 hashes, Python/R package versions, git SHA, random seed, PRISMA counts → `provenance.json` + auto-drafted SCI `METHODS_DRAFT.md` |
 | **Hard Audit Gates (0–3, 6)** | `bioaudit.gates` | Exact clinical column whitelisting, matrix scale diagnostics, duplicate cohort blocking, pharmacodynamic positive controls, honest 4-tier verdict |
-| **Clinical Biostatistics (Gate 4)** | `bioaudit.clinical_stats` | Paired tissue-composition OLS residuals (`FABP4/PECAM1/EPCAM/COL1A1`), Leave-One-Out (LOO), standardized 4-tier ANCOVA ladder (`M1–M4` with HC3, Rank-ANCOVA & `df >= 5` guard), longitudinal LMM, DerSimonian-Laird Random-Effects Meta (`I²`, LOO, Egger), 4-tier stepwise Cox PH |
-| **Pathway & TF Activity** | `bioaudit.pathway` | Vectorized ssGSEA / Z-score signatures, deterministic Pre-ranked GSEA (`gseapy` + offline fallback), ULM pathway & transcription factor activity inference (`decoupler`-aligned) |
+| **Clinical Biostatistics (Gate 4)** | `bioaudit.clinical_stats` | Paired tissue-composition OLS residuals (`FABP4/PECAM1/EPCAM/COL1A1`), Leave-One-Out (LOO), standardized 4-tier ANCOVA ladder (`M1–M4` with HC3, exact t-CI, Rank-ANCOVA & `df >= 5` guard), longitudinal LMM, Random-Effects Meta (**REML / Paule-Mandel / DL + HKSJ + 95% Prediction Interval**, `I²`, LOO, Egger), 4-tier stepwise Cox PH |
+| **Pathway & TF Activity** | `bioaudit.pathway` | Tie-aware vectorized ssGSEA (aligned with R `GSVA`, `r > 0.995`), exact `O(k log k)` vectorized Pre-ranked GSEA (`gseapy` auto-route + offline engine), single-BLAS ULM pathway & TF activity inference (`decoupler`-aligned) |
 | **TME & Drug Sensitivity** | `bioaudit.tme_drug` | ESTIMATE-style Immune/Stromal/Purity + 10-lineage TME scoring, checkpoint exhaustion audit, Geeleher/oncoPredict-style Ridge IC50 drug sensitivity predictor |
-| **Single-Cell & Mechanism Trio** | `bioaudit.scrna` | Donor-level pseudobulk + ambient RNA QC + BH-FDR, ligand-receptor cell-cell communication (LIANA-style permutation test), CytoTRACE-like stemness & diffusion pseudotime, sliding-window malignant CNV proxy |
-| **Anti-Leakage ML Benchmark** | `bioaudit.ml_benchmark` | Strict **Nested Cross-Validation** (all scaling & feature selection fit inside training folds), multi-model diagnostic & survival benchmark, ROC/PR-AUC, Brier, Calibration Curve, Decision Curve Analysis (DCA), permutation importance |
-| **Mendelian Randomization** | `bioaudit.mendelian` | Weak-instrument $F > 10$ & palindromic QC, IVW (Multiplicative RE / FE), MR-Egger (+ pleiotropy intercept), Weighted Median, Cochran's $Q$, LOO + 4-panel MR figure & R `TwoSampleMR` bridge |
+| **Single-Cell & Mechanism Trio** | `bioaudit.scrna` | Native `AnnData` + `scipy.sparse` support; donor pseudobulk (`PyDESeq2` auto-route + OLS-HC3 fallback) & ambient RNA QC, geometric LR permutation communication, CytoTRACE-like stemness & true **Haghverdi (2016) Diffusion / Geodesic Pseudotime**, **chromosome-bounded** sliding-window CNV proxy |
+| **Anti-Leakage ML Benchmark** | `bioaudit.ml_benchmark` | Strict **Nested Cross-Validation** (all scaling & feature selection fit inside training folds), exact **DeLong ROC-AUC 95% CI & two-model Z-test** (cross-verified `< 1e-7` vs R `pROC`), multi-model diagnostic (with optional `XGBoost`/`SHAP`) & survival benchmark, active-feature permutation importance, Calibration & DCA |
+| **Mendelian Randomization** | `bioaudit.mendelian` | True two-sample GWAS allele/strand harmonization (`harmonize_two_sample_gwas`), weak-instrument `F > 10` & palindromic EAF QC, IVW (MRE/FE), Weighted Median, **Weighted Mode**, MR-Egger (+ `I²_GX` NOME check), **MR-PRESSO** outlier detection & corrected IVW, **Steiger** directionality test + 4-panel figure & R `TwoSampleMR` bridge |
 | **Multi-Omics Intersections** | `bioaudit.intersections` | Exact exclusive overlaps, pairwise Jaccard & Fisher P, publication UpSet dot-matrix, 3-layer cubic Bezier Sankey (Target → Pathway → Drug), jewel-tone Venn |
-| **Molecular Docking & 3D** | `bioaudit.docking` | RCSB PDB / PubChem auto-fetch, OpenBabel PDBQT prep (Unicode-path safe), AutoDock Vina 1.2 docking, heavy-atom H-bond/hydrophobic profiling, headless PyMOL 3D ray-tracing + 2D contact schematic |
-| **R Dual-Stack Bridge** | `bioaudit.r_bridge` + `r/` | Auto-discovers `Rscript` across OSes; runs native R `limma` + `GSVA`, `Seurat`/`CellChat` bridge, and `oncoPredict` bridge with full `sessionInfo()` logging |
+| **Molecular Docking & 3D** | `bioaudit.docking` | RCSB PDB / PubChem auto-fetch, physiological pH 7.4 **Meeko + RDKit** ligand PDBQT prep (Unicode-path safe), AutoDock Vina 1.2 docking, **in-place symmetry-corrected Redocking RMSD (`< 2.0 Å` gate)**, geometry-typed H-bond/Salt Bridge/π–π/Halogen/Hydrophobic profiling, headless PyMOL 3D ray-tracing + 2D contact schematic |
+| **R Dual-Stack Bridge** | `bioaudit.r_bridge` + `bioaudit.r_scripts` | Wheel/Docker-safe `importlib.resources` bundled R scripts; cross-OS + Windows Registry `Rscript` auto-discovery; complete Python wrappers for native R `limma` + `GSVA`, `TwoSampleMR`, `oncoPredict`, and `Seurat`/`CellChat` with `sessionInfo()` logging |
 | **Publication Plots & Reports** | `bioaudit.plotting`, `bioaudit.reporting` | 300 DPI Nature/Okabe-Ito figures (Forest, ANCOVA ladder, ROC+Calibration+DCA, LR bubble, TME heatmap) + structured Markdown/Word (`.docx`) reports |
 
 ---
@@ -69,8 +69,12 @@ Generates a deterministic synthetic multi-cohort benchmark (paired pre/post coho
 bioaudit demo --out ./demo_output --seed 42
 ```
 
-### 4. Run Directly on Real Expression + Metadata CSVs
+### 4. YAML-Driven Pipeline & Real-Data CLI Commands
 ```bash
+# Run a YAML-configured audit workflow
+bioaudit run examples/demo_config.yaml --out ./yaml_demo_out
+
+# Audit real expression + metadata CSVs (add --pair-col patient_id for paired pre/post + tissue residual check)
 bioaudit audit-csv \
   --expr ./expr_genes_by_samples.csv \
   --meta ./clinical_meta.csv \
@@ -81,6 +85,14 @@ bioaudit audit-csv \
   --ctrl Sensitive \
   --out ./my_audit \
   --run-ml
+
+# Two-Sample Mendelian Randomization (harmonization + IVW/Egger/WM/Mode + MR-PRESSO + Steiger + 4-panel PNG)
+bioaudit mr --exposure ./exp_gwas.csv --outcome ./out_gwas.csv \
+  --exposure-name Exposure --outcome-name Outcome --n-exp 50000 --n-out 50000 --out ./mr_out
+
+# AutoDock Vina Molecular Docking + Meeko/RDKit prep + Co-Crystal Redocking RMSD + PyMOL 3D
+bioaudit dock --pdb 3ERT --ligand 449459 --cocrystal-resname OHT --chain A --pymol \
+  --title "ESR1 (3ERT) + 4-Hydroxytamoxifen" --out ./dock_out
 ```
 
 ### 5. Python API Cookbook
@@ -115,13 +127,13 @@ Browse the fully executed, real-data Jupyter Notebook with embedded tables and 3
 ### 7. Zero-Setup Reproducible Docker Container (Python + R Dual-Stack)
 ```bash
 # Build the Python 3.11 + R 4.4.1 (limma + GSVA) reproducible image
-docker build -t bioaudit-kit:0.2.0 .
+docker build -t bioaudit-kit:0.4.0 .
 
 # Verify both Python and R environments inside the container
-docker run --rm bioaudit-kit:0.2.0 env-check
+docker run --rm bioaudit-kit:0.4.0 env-check
 
 # Run full Python + R dual-stack demo and export reports/figures to host
-docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.2.0 demo --out /work/out --run-r
+docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.4.0 demo --out /work/out --run-r
 ```
 
 ### 8. Run Automated Tests & Linter

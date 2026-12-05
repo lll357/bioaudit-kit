@@ -1,4 +1,4 @@
-"""Gate 4 clinical biostatistics engine: ANCOVA ladder, LMM, Meta+LOO+Egger, Cox, Deconv."""
+"""Gate 4 clinical biostatistics engine: ANCOVA ladder, LMM, Meta (REML/PM/DL + HKSJ), Cox, Deconv."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from lifelines import CoxPHFitter, KaplanMeierFitter
 from lifelines.statistics import logrank_test
-from scipy import special, stats
+from scipy import optimize, special, stats
 from sklearn.metrics import roc_auc_score
 
 
@@ -30,7 +30,7 @@ def _hedges_j(df: float) -> float:
 
 
 def hedges_g_paired(diff: np.ndarray | Sequence[float]) -> dict[str, float]:
-    """Exact paired Hedges' g_z with variance and 95% CI."""
+    """Exact paired Hedges' g_z with variance and exact t-distribution 95% CI."""
     d = np.asarray(diff, dtype=float)
     d = d[np.isfinite(d)]
     n = len(d)
@@ -44,12 +44,13 @@ def hedges_g_paired(diff: np.ndarray | Sequence[float]) -> dict[str, float]:
     g = j * dz
     var_g = (1.0 / n) + (g ** 2) / (2.0 * n)
     se = math.sqrt(var_g)
+    t_crit = float(stats.t.ppf(0.975, df=n - 1))
     return {
         "n": int(n),
         "g": float(g),
         "se": float(se),
-        "ci_low": float(g - 1.96 * se),
-        "ci_high": float(g + 1.96 * se),
+        "ci_low": float(g - t_crit * se),
+        "ci_high": float(g + t_crit * se),
     }
 
 
@@ -57,7 +58,7 @@ def hedges_g_unpaired(
     case_vals: np.ndarray | Sequence[float],
     ctrl_vals: np.ndarray | Sequence[float],
 ) -> dict[str, float]:
-    """Exact unpaired Hedges' g (case - ctrl) with variance and 95% CI."""
+    """Exact unpaired Hedges' g (case - ctrl) with variance and exact t-distribution 95% CI."""
     x1 = np.asarray(case_vals, dtype=float)
     x0 = np.asarray(ctrl_vals, dtype=float)
     x1 = x1[np.isfinite(x1)]
@@ -76,13 +77,14 @@ def hedges_g_unpaired(
     g = j * d
     var_g = (n1 + n0) / (n1 * n0) + (g ** 2) / (2.0 * (n1 + n0))
     se = math.sqrt(var_g)
+    t_crit = float(stats.t.ppf(0.975, df=df))
     return {
         "n1": int(n1),
         "n0": int(n0),
         "g": float(g),
         "se": float(se),
-        "ci_low": float(g - 1.96 * se),
-        "ci_high": float(g + 1.96 * se),
+        "ci_low": float(g - t_crit * se),
+        "ci_high": float(g + t_crit * se),
     }
 
 
@@ -221,7 +223,7 @@ def _fit_ancova_tier(
     cov_cols: list[str],
     min_resid_df: int = 5,
 ) -> dict[str, Any]:
-    """Fit OLS ANCOVA with HC3 robust SE and df >= min_resid_df overfitting guard."""
+    """Fit OLS ANCOVA with HC3 robust SE, exact t-CI, and df >= min_resid_df guard."""
     cols = [y_col, group_col] + [c for c in cov_cols if c in df.columns]
     sub = df[cols].dropna()
     n = len(sub)
@@ -237,6 +239,8 @@ def _fit_ancova_tier(
             "p_ols": np.nan,
             "se_hc3": np.nan,
             "p_hc3": np.nan,
+            "ci_low": np.nan,
+            "ci_high": np.nan,
             "r2": np.nan,
             "covariates": [c for c in cov_cols if c in df.columns],
         }
@@ -244,17 +248,21 @@ def _fit_ancova_tier(
     ols = sm.OLS(sub[y_col], X).fit()
     hc3 = ols.get_robustcov_results(cov_type="HC3")
     g_idx = list(X.columns).index(group_col)
+    df_r = int(ols.df_resid)
+    t_crit = float(stats.t.ppf(0.975, df=max(1, df_r)))
+    beta_val = float(ols.params[group_col])
+    se_hc3_val = float(hc3.bse[g_idx])
     return {
         "status": "ok",
         "n": int(n),
-        "resid_df": int(ols.df_resid),
-        "beta_z": float(ols.params[group_col]),
+        "resid_df": df_r,
+        "beta_z": beta_val,
         "se_ols": float(ols.bse[group_col]),
         "p_ols": float(ols.pvalues[group_col]),
-        "se_hc3": float(hc3.bse[g_idx]),
+        "se_hc3": se_hc3_val,
         "p_hc3": float(hc3.pvalues[g_idx]),
-        "ci_low": float(ols.params[group_col] - 1.96 * hc3.bse[g_idx]),
-        "ci_high": float(ols.params[group_col] + 1.96 * hc3.bse[g_idx]),
+        "ci_low": float(beta_val - t_crit * se_hc3_val),
+        "ci_high": float(beta_val + t_crit * se_hc3_val),
         "r2": float(ols.rsquared),
         "covariates": [c for c in cov_cols if c in df.columns],
     }
@@ -387,12 +395,93 @@ def audit_longitudinal_lmm(
     }
 
 
+def _tau2_dl(yi: np.ndarray, vi: np.ndarray) -> float:
+    """DerSimonian-Laird moment estimator for between-study variance tau^2."""
+    k = len(yi)
+    if k <= 1:
+        return 0.0
+    wi = 1.0 / vi
+    theta = float(np.sum(wi * yi) / np.sum(wi))
+    Q = float(np.sum(wi * (yi - theta) ** 2))
+    C = float(np.sum(wi) - np.sum(wi ** 2) / np.sum(wi))
+    return max(0.0, (Q - (k - 1)) / C) if C > 0 else 0.0
+
+
+def _tau2_pm(yi: np.ndarray, vi: np.ndarray) -> float:
+    """Paule-Mandel iterative/exact root estimator solving Q(tau^2) = k - 1."""
+    k = len(yi)
+    if k <= 1:
+        return 0.0
+
+    def q_minus_df(t2: float) -> float:
+        w = 1.0 / (vi + t2)
+        th = float(np.sum(w * yi) / np.sum(w))
+        return float(np.sum(w * (yi - th) ** 2) - (k - 1))
+
+    if q_minus_df(0.0) <= 0.0:
+        return 0.0
+    upper = max(1.0, float(np.var(yi, ddof=1)) * 4.0, float(np.max(vi)) * 4.0)
+    while q_minus_df(upper) > 0.0 and upper < 1e8:
+        upper *= 4.0
+    if q_minus_df(upper) > 0.0:
+        return float(upper)
+    return float(optimize.brentq(q_minus_df, 0.0, upper, xtol=1e-10))
+
+
+def _tau2_reml(yi: np.ndarray, vi: np.ndarray) -> float:
+    """Restricted Maximum Likelihood (REML) estimator for tau^2 (Viechtbauer 2005 / metafor)."""
+    k = len(yi)
+    if k <= 1:
+        return 0.0
+
+    def neg_reml_ll(t2: float) -> float:
+        vt = vi + t2
+        w = 1.0 / vt
+        sum_w = float(np.sum(w))
+        th = float(np.sum(w * yi) / sum_w)
+        q_t = float(np.sum(w * (yi - th) ** 2))
+        return 0.5 * (float(np.sum(np.log(vt))) + math.log(sum_w) + q_t)
+
+    # Analytical REML score derivative at tau^2 = 0: if <= 0, boundary optimum is 0
+    w0 = 1.0 / vi
+    sw0 = float(np.sum(w0))
+    th0 = float(np.sum(w0 * yi) / sw0)
+    # P = W - W 1 (1^T W 1)^-1 1^T W; score(0) = 0.5 * (y^T P^2 y - tr(P))
+    py = w0 * (yi - th0)
+    tr_p = sw0 - float(np.sum(w0 ** 2)) / sw0
+    score0 = 0.5 * (float(np.sum(py ** 2)) - tr_p)
+    if score0 <= 1e-12:
+        return 0.0
+
+    upper = max(1.0, float(np.var(yi, ddof=1)) * 10.0, float(np.max(vi)) * 10.0, _tau2_dl(yi, vi) * 5.0)
+    res = optimize.minimize_scalar(neg_reml_ll, bounds=(0.0, upper), method="bounded", options={"xatol": 1e-10})
+    t2 = float(max(0.0, res.x))
+    return t2 if neg_reml_ll(t2) < neg_reml_ll(0.0) else 0.0
+
+
+def _estimate_tau2(yi: np.ndarray, vi: np.ndarray, method: str) -> float:
+    m = method.lower()
+    if m == "reml":
+        return _tau2_reml(yi, vi)
+    if m in ("pm", "paule-mandel", "paule_mandel"):
+        return _tau2_pm(yi, vi)
+    if m == "dl":
+        return _tau2_dl(yi, vi)
+    raise ValueError(f"Unsupported meta-analysis tau^2 method '{method}'. Use 'reml', 'pm', or 'dl'.")
+
+
 def random_effects_meta(
     effects: Sequence[float],
     ses: Sequence[float],
     labels: Sequence[str] | None = None,
+    method: str = "reml",
+    hksj: bool = False,
 ) -> dict[str, Any]:
-    """DerSimonian-Laird random-effects meta-analysis with I², Q, LOO, and Egger's test."""
+    """Random-effects meta-analysis supporting REML, Paule-Mandel, DL + HKSJ, Prediction Interval, LOO & Egger.
+
+    Always reports HKSJ-adjusted inference (`hksj_*`) and 95% Prediction Interval (`pi_low`, `pi_high`)
+    alongside standard Wald estimates; set `hksj=True` to use HKSJ for the primary `ci_low`/`ci_high`/`p_val`.
+    """
     yi = np.asarray(effects, dtype=float)
     sei = np.asarray(ses, dtype=float)
     mask = np.isfinite(yi) & np.isfinite(sei) & (sei > 0)
@@ -417,31 +506,68 @@ def random_effects_meta(
         p = float(2.0 * stats.norm.sf(abs(z)))
         return {
             "k": 1,
+            "method": method.lower(),
+            "hksj_primary": bool(hksj),
             "pooled_effect": theta_fe,
             "pooled_se": se,
             "ci_low": theta_fe - 1.96 * se,
             "ci_high": theta_fe + 1.96 * se,
             "z": float(z),
             "p_val": p,
+            "hksj_se": se,
+            "hksj_ci_low": np.nan,
+            "hksj_ci_high": np.nan,
+            "hksj_p_val": np.nan,
+            "pi_low": np.nan,
+            "pi_high": np.nan,
             "Q": 0.0,
             "Q_p": 1.0,
             "I2": 0.0,
             "tau2": 0.0,
+            "tau2_dl": 0.0,
+            "tau2_reml": 0.0,
+            "tau2_pm": 0.0,
             "egger_p": np.nan,
+            "weights_pct": [100.0],
+            "studies": lbls,
             "loo": [],
         }
 
     Q = float(np.sum(wi_fe * (yi - theta_fe) ** 2))
     Q_p = float(stats.chi2.sf(Q, df=k - 1))
-    C = float(np.sum(wi_fe) - np.sum(wi_fe ** 2) / np.sum(wi_fe))
-    tau2 = max(0.0, (Q - (k - 1)) / C) if C > 0 else 0.0
     I2 = max(0.0, (Q - (k - 1)) / Q * 100.0) if Q > 0 else 0.0
 
+    t2_dl = _tau2_dl(yi, vi)
+    t2_reml = _tau2_reml(yi, vi)
+    t2_pm = _tau2_pm(yi, vi)
+    tau2 = _estimate_tau2(yi, vi, method)
+
     wi_re = 1.0 / (vi + tau2)
-    theta_re = float(np.sum(wi_re * yi) / np.sum(wi_re))
-    se_re = float(math.sqrt(1.0 / np.sum(wi_re)))
+    sum_wre = float(np.sum(wi_re))
+    theta_re = float(np.sum(wi_re * yi) / sum_wre)
+    se_re = float(math.sqrt(1.0 / sum_wre))
     z_re = theta_re / se_re
-    p_re = float(2.0 * stats.norm.sf(abs(z_re)))
+    p_wald = float(2.0 * stats.norm.sf(abs(z_re)))
+    ci_low_wald = float(theta_re - 1.96 * se_re)
+    ci_high_wald = float(theta_re + 1.96 * se_re)
+
+    # Hartung-Knapp-Sidik-Jonkman (HKSJ) with conservative q_hk >= 1 floor (Knapp & Hartung 2003)
+    q_hk = max(1.0, float(np.sum(wi_re * (yi - theta_re) ** 2) / (k - 1)))
+    se_hksj = float(math.sqrt(q_hk / sum_wre))
+    t_hk = theta_re / se_hksj
+    t_crit_hk = float(stats.t.ppf(0.975, df=k - 1))
+    ci_low_hk = float(theta_re - t_crit_hk * se_hksj)
+    ci_high_hk = float(theta_re + t_crit_hk * se_hksj)
+    p_hksj = float(2.0 * stats.t.sf(abs(t_hk), df=k - 1))
+
+    # 95% Prediction Interval for a future study (requires k >= 3, df = k - 2)
+    if k >= 3:
+        se_pred = math.sqrt(tau2 + (se_hksj ** 2 if hksj else se_re ** 2))
+        t_pred = float(stats.t.ppf(0.975, df=k - 2))
+        pi_low = float(theta_re - t_pred * se_pred)
+        pi_high = float(theta_re + t_pred * se_pred)
+    else:
+        pi_low, pi_high = np.nan, np.nan
 
     # Egger's regression asymmetry test (requires k >= 3)
     egger_p = np.nan
@@ -451,49 +577,57 @@ def random_effects_meta(
         eg_mod = sm.OLS(snd, sm.add_constant(precision, has_constant="add")).fit()
         egger_p = float(eg_mod.pvalues[0])
 
-    # Leave-One-Out meta sensitivity
+    # Leave-One-Out meta sensitivity using the same tau^2 method
     loo_rows = []
-    if k >= 2:
-        for idx in range(k):
-            sub_y = np.delete(yi, idx)
-            sub_s = np.delete(sei, idx)
-            sub_v = sub_s ** 2
-            sub_w = 1.0 / sub_v
-            sub_fe = float(np.sum(sub_w * sub_y) / np.sum(sub_w))
-            if len(sub_y) > 1:
-                sub_q = float(np.sum(sub_w * (sub_y - sub_fe) ** 2))
-                sub_c = float(np.sum(sub_w) - np.sum(sub_w ** 2) / np.sum(sub_w))
-                sub_t2 = max(0.0, (sub_q - (len(sub_y) - 1)) / sub_c) if sub_c > 0 else 0.0
-                sub_wr = 1.0 / (sub_v + sub_t2)
-                est = float(np.sum(sub_wr * sub_y) / np.sum(sub_wr))
-                se_l = float(math.sqrt(1.0 / np.sum(sub_wr)))
-            else:
-                est = float(sub_y[0])
-                se_l = float(sub_s[0])
-            p_l = float(2.0 * stats.norm.sf(abs(est / se_l)))
-            loo_rows.append(
-                {
-                    "omitted_study": lbls[idx],
-                    "pooled_effect": est,
-                    "pooled_se": se_l,
-                    "p_val": p_l,
-                }
-            )
+    for idx in range(k):
+        sub_y = np.delete(yi, idx)
+        sub_s = np.delete(sei, idx)
+        sub_v = sub_s ** 2
+        if len(sub_y) > 1:
+            sub_t2 = _estimate_tau2(sub_y, sub_v, method)
+            sub_wr = 1.0 / (sub_v + sub_t2)
+            est = float(np.sum(sub_wr * sub_y) / np.sum(sub_wr))
+            se_l = float(math.sqrt(1.0 / np.sum(sub_wr)))
+        else:
+            est = float(sub_y[0])
+            se_l = float(sub_s[0])
+        p_l = float(2.0 * stats.norm.sf(abs(est / se_l)))
+        loo_rows.append(
+            {
+                "omitted_study": lbls[idx],
+                "pooled_effect": est,
+                "pooled_se": se_l,
+                "p_val": p_l,
+            }
+        )
 
     return {
         "k": int(k),
+        "method": method.lower(),
+        "hksj_primary": bool(hksj),
         "pooled_effect": theta_re,
-        "pooled_se": se_re,
-        "ci_low": float(theta_re - 1.96 * se_re),
-        "ci_high": float(theta_re + 1.96 * se_re),
-        "z": float(z_re),
-        "p_val": p_re,
+        "pooled_se": se_hksj if hksj else se_re,
+        "ci_low": ci_low_hk if hksj else ci_low_wald,
+        "ci_high": ci_high_hk if hksj else ci_high_wald,
+        "z": float(t_hk if hksj else z_re),
+        "p_val": p_hksj if hksj else p_wald,
+        "wald_se": se_re,
+        "wald_p_val": p_wald,
+        "hksj_se": se_hksj,
+        "hksj_ci_low": ci_low_hk,
+        "hksj_ci_high": ci_high_hk,
+        "hksj_p_val": p_hksj,
+        "pi_low": pi_low,
+        "pi_high": pi_high,
         "Q": Q,
         "Q_p": Q_p,
         "I2": float(I2),
         "tau2": float(tau2),
+        "tau2_dl": float(t2_dl),
+        "tau2_reml": float(t2_reml),
+        "tau2_pm": float(t2_pm),
         "egger_p": egger_p,
-        "weights_pct": [float(w / np.sum(wi_re) * 100.0) for w in wi_re],
+        "weights_pct": [float(w / sum_wre * 100.0) for w in wi_re],
         "studies": lbls,
         "loo": loo_rows,
     }

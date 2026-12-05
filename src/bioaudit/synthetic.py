@@ -299,8 +299,10 @@ def generate_scrna_dataset(n_cells: int = 320, seed: int = 42) -> dict[str, Any]
         },
         index=cell_ids,
     )
+    gene_chrom_map = {g: g.split("_")[0] for g in chr_genes}
     return {
         "expr_cells": expr_df,
         "meta_cells": meta_df,
         "genomic_order": chr_genes,
+        "gene_chrom_map": gene_chrom_map,
     }

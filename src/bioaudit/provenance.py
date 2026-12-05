@@ -22,6 +22,7 @@ KEY_PACKAGES = [
     "lifelines",
     "matplotlib",
     "seaborn",
+    "PyYAML",
     "scanpy",
     "anndata",
     "pydeseq2",
@@ -29,6 +30,10 @@ KEY_PACKAGES = [
     "decoupler",
     "shap",
     "xgboost",
+    "rdkit",
+    "meeko",
+    "openbabel-wheel",
+    "pymol-open-source",
 ]
 
 
@@ -214,7 +219,8 @@ class ProvenanceTracker:
                     "ANCOVA ladder (`M1 Base` with HC3 heteroskedasticity-robust SE and rank-ANCOVA, `M2 +Subtype/Proliferation`, "
                     "`M3 +TissueComposition`, `M4 Full`) enforcing residual degrees of freedom `df >= 5`. Multi-timepoint cohorts "
                     "were modeled via linear mixed-effects models (`Expr_z ~ Time * Group + (1 | Patient)`). Cross-cohort synthesis "
-                    "used DerSimonian-Laird random-effects meta-analysis reporting `I²`, Cochran's `Q`, LOO influence, and Egger's "
+                    "used REML/Paule-Mandel/DerSimonian-Laird random-effects meta-analysis reporting `I²`, Cochran's `Q`, "
+                    "Hartung-Knapp-Sidik-Jonkman (HKSJ) intervals, 95% prediction intervals, LOO influence, and Egger's "
                     "asymmetry test, calibrated against pharmacodynamic positive controls."
                 ),
                 "",

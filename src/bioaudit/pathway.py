@@ -1,4 +1,4 @@
-"""Functional enrichment, ssGSEA, pre-ranked GSEA, and ULM pathway/TF activity inference."""
+"""Functional enrichment, tie-aware ssGSEA, exact O(k log k) Pre-ranked GSEA, and vectorized ULM TF activity."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ CURATED_ONCOLOGY_GENESETS: dict[str, list[str]] = {
 }
 
 CURATED_TF_REGULONS: list[tuple[str, str, float]] = [
-    # (source_tf, target_gene, weight)
     ("ESR1", "PGR", 1.0), ("ESR1", "TFF1", 1.0), ("ESR1", "GREB1", 1.0), ("ESR1", "XBP1", 0.8),
     ("ESR1", "FOXA1", 0.7), ("ESR1", "VIM", -0.8), ("ESR1", "ZEB1", -0.8),
     ("E2F1", "MKI67", 1.0), ("E2F1", "CDC7", 1.0), ("E2F1", "TOP2A", 1.0), ("E2F1", "CDK1", 1.0),
@@ -65,13 +64,7 @@ def ssgsea_score(
     min_genes: int = 3,
     normalize: bool = True,
 ) -> pd.DataFrame:
-    """Compute vectorized Barbie et al. (2009) ssGSEA scores (gene_sets x samples).
-
-    Parameters
-    ----------
-    expr : pd.DataFrame
-        Expression matrix indexed by gene symbols, columns = samples.
-    """
+    """Compute vectorized Barbie et al. (2009) ssGSEA scores with average tie ranks (aligned with GSVA::ssgseaParam)."""
     gsets = gene_sets or CURATED_ONCOLOGY_GENESETS
     genes = pd.Index(expr.index.astype(str))
     n_genes = len(genes)
@@ -79,13 +72,11 @@ def ssgsea_score(
         raise ValueError("Expression matrix has too few genes for ssGSEA.")
 
     vals = expr.to_numpy(dtype=float)
-    n_samples = vals.shape[1]
-    # Rank descending per sample (1 .. n_genes) -> rank weights n_genes .. 1
-    order = np.argsort(-vals, axis=0)
-    ranks_desc = np.empty_like(vals)
-    col_idx = np.arange(n_samples)[None, :]
-    ranks_desc[order, col_idx] = np.arange(n_genes, 0, -1)[:, None]
-    weights = np.power(ranks_desc, alpha)
+    # Ascending average ranks (1 .. n_genes; highest expression -> rank n_genes), matching GSVA
+    ranks_asc = stats.rankdata(vals, axis=0, method="average")
+    weights = np.power(ranks_asc, alpha)
+    order = np.argsort(-vals, axis=0, kind="mergesort")
+    w_sorted_all = np.take_along_axis(weights, order, axis=0)
 
     scores: dict[str, np.ndarray] = {}
     for gs_name, members in gsets.items():
@@ -93,19 +84,15 @@ def ssgsea_score(
         n_hit = int(in_set.sum())
         if n_hit < min_genes or n_hit >= n_genes:
             continue
-        # Sort indicator along descending expression order for each sample
-        in_sorted = in_set[order]  # shape: (n_genes, n_samples)
-        w_sorted = np.take_along_axis(weights, order, axis=0)
-
-        hit_w = np.where(in_sorted, w_sorted, 0.0)
+        in_sorted = in_set[order]
+        hit_w = np.where(in_sorted, w_sorted_all, 0.0)
         hit_denom = np.sum(hit_w, axis=0)
         hit_denom = np.where(hit_denom == 0, 1.0, hit_denom)
         p_hit = np.cumsum(hit_w, axis=0) / hit_denom[None, :]
 
         miss = np.where(in_sorted, 0.0, 1.0)
         p_miss = np.cumsum(miss, axis=0) / float(n_genes - n_hit)
-        es = np.sum(p_hit - p_miss, axis=0)
-        scores[gs_name] = es
+        scores[gs_name] = np.sum(p_hit - p_miss, axis=0)
 
     df_scores = pd.DataFrame(scores, index=expr.columns).T
     if normalize and not df_scores.empty:
@@ -115,6 +102,59 @@ def ssgsea_score(
     return df_scores
 
 
+def _sparse_gsea_es_batch(pos_sorted: np.ndarray, abs_w: np.ndarray, n_total: int) -> np.ndarray:
+    """Exact Subramanian (2005) ES for a batch of sorted hit index arrays in O(B * n_hit) without O(n_total) cumsum.
+
+    Parameters
+    ----------
+    pos_sorted : np.ndarray of shape (B, n_hit)
+        Sorted 0-based hit positions for each permutation.
+    abs_w : np.ndarray of shape (n_total,)
+        |metric|^weight for all ranked genes.
+    """
+    n_hit = pos_sorted.shape[1]
+    n_miss = float(n_total - n_hit)
+    hit_w = abs_w[pos_sorted]  # (B, n_hit)
+    denom = np.sum(hit_w, axis=1, keepdims=True)
+    safe_denom = np.where(denom > 0, denom, 1.0)
+    p_hit_inc = hit_w / safe_denom
+    p_hit = np.cumsum(p_hit_inc, axis=1)
+
+    # Number of misses strictly preceding each hit position pos_sorted[:, j] is pos_sorted[:, j] - j
+    j_idx = np.arange(n_hit, dtype=float)[None, :]
+    p_miss = (pos_sorted - j_idx) / n_miss
+
+    top = p_hit - p_miss
+    bot = (p_hit - p_hit_inc) - p_miss
+
+    max_top = np.max(top, axis=1)
+    min_bot = np.min(bot, axis=1)
+    es = np.where(np.abs(max_top) >= np.abs(min_bot), max_top, min_bot)
+    return np.where(denom.ravel() > 0, es, 0.0)
+
+
+def _sample_hit_positions_batch(
+    rng: np.random.Generator,
+    n_total: int,
+    n_hit: int,
+    batch_size: int,
+) -> np.ndarray:
+    """Sample `batch_size` sorted without-replacement hit position rows of length `n_hit` from `0..n_total-1`."""
+    if n_total <= 4096:
+        # Fast exact without-replacement sampling via argpartition
+        keys = rng.random((batch_size, n_total))
+        idx = np.argpartition(keys, n_hit, axis=1)[:, :n_hit]
+        idx.sort(axis=1)
+        return idx
+    # Memory-safe O(batch_size * n_hit log n_hit) sampling for transcriptome-scale gene lists (>20k genes)
+    out = np.empty((batch_size, n_hit), dtype=np.int64)
+    for b in range(batch_size):
+        row = rng.choice(n_total, size=n_hit, replace=False)
+        row.sort()
+        out[b] = row
+    return out
+
+
 def preranked_gsea(
     gene_stats: pd.Series,
     gene_sets: dict[str, list[str]] | None = None,
@@ -122,48 +162,105 @@ def preranked_gsea(
     weight: float = 1.0,
     min_genes: int = 3,
     seed: int = 42,
+    backend: str = "auto",
 ) -> pd.DataFrame:
-    """Deterministic Subramanian et al. (2005) Pre-ranked GSEA (offline & CI-safe)."""
+    """Fast exact Subramanian et al. (2005) Pre-ranked GSEA with O(k log k) vectorized null & size caching.
+
+    Set `backend="gseapy"` (or `"auto"` when `gseapy` is installed and `n_total >= 1500`) to route
+    to the optional gseapy Rust/C backend while keeping identical output schema.
+    """
     gsets = gene_sets or CURATED_ONCOLOGY_GENESETS
     ranked = gene_stats.dropna().sort_values(ascending=False)
+    n_total = len(ranked)
+
+    if backend == "gseapy" or (backend == "auto" and n_total >= 1500):
+        try:
+            import gseapy as gp
+
+            rnk_df = ranked.reset_index()
+            rnk_df.columns = ["gene", "score"]
+            pre = gp.prerank(
+                rnk=rnk_df,
+                gene_sets=gsets,
+                min_size=min_genes,
+                max_size=max(5000, n_total),
+                permutation_num=n_perm,
+                weighted_score_type=weight,
+                seed=seed,
+                outdir=None,
+                verbose=False,
+            )
+            res = pre.res2d.rename(
+                columns={
+                    "Term": "pathway",
+                    "ES": "es",
+                    "NES": "nes",
+                    "NOM p-val": "p_val",
+                    "FDR q-val": "fdr_bh",
+                    "Lead_genes": "leading_edge",
+                }
+            )
+            if "Tag %" in res.columns:
+                res["n_genes"] = res["Tag %"].astype(str).str.split("/").str[1].astype(int)
+            else:
+                res["n_genes"] = [len(set(gsets.get(t, [])) & set(ranked.index)) for t in res["pathway"]]
+            cols = ["pathway", "n_genes", "es", "nes", "p_val", "fdr_bh", "leading_edge"]
+            return res[cols].sort_values("p_val").reset_index(drop=True)
+        except ImportError:
+            if backend == "gseapy":
+                raise
+
     genes = ranked.index.astype(str).to_numpy()
     metrics = ranked.to_numpy(dtype=float)
     abs_w = np.power(np.abs(metrics), weight)
-    n_total = len(genes)
+    gene_to_pos = {g: i for i, g in enumerate(genes)}
     rng = np.random.default_rng(seed)
 
-    def _calc_es(hit_mask: np.ndarray) -> tuple[float, int]:
-        n_hit = int(hit_mask.sum())
-        n_miss = n_total - n_hit
-        hw = np.where(hit_mask, abs_w, 0.0)
-        denom = float(hw.sum())
-        if denom <= 0:
-            return 0.0, 0
-        running = np.cumsum(hw / denom - (~hit_mask).astype(float) / n_miss)
-        max_idx = int(np.argmax(np.abs(running)))
-        return float(running[max_idx]), max_idx
+    # Cache permutation null ES distributions by gene-set size n_hit (huge speedup for GMT collections)
+    null_cache: dict[int, np.ndarray] = {}
+
+    def _get_null_es(n_hit: int) -> np.ndarray:
+        if n_hit not in null_cache:
+            null_es = np.empty(n_perm, dtype=float)
+            cursor = 0
+            while cursor < n_perm:
+                bs = min(128, n_perm - cursor)
+                pos_b = _sample_hit_positions_batch(rng, n_total, n_hit, bs)
+                null_es[cursor : cursor + bs] = _sparse_gsea_es_batch(pos_b, abs_w, n_total)
+                cursor += bs
+            null_cache[n_hit] = null_es
+        return null_cache[n_hit]
 
     rows: list[dict[str, Any]] = []
     for gs_name, members in gsets.items():
-        member_set = set(members)
-        hit_mask = np.array([g in member_set for g in genes], dtype=bool)
-        n_hit = int(hit_mask.sum())
+        pos_list = sorted({gene_to_pos[g] for g in members if g in gene_to_pos})
+        n_hit = len(pos_list)
         if n_hit < min_genes or n_hit >= n_total:
             continue
-        es, peak_idx = _calc_es(hit_mask)
-        if es >= 0:
-            lead = genes[: peak_idx + 1][hit_mask[: peak_idx + 1]]
+
+        pos_arr = np.asarray(pos_list, dtype=np.int64)
+        hit_w = abs_w[pos_arr]
+        denom = float(np.sum(hit_w))
+        if denom <= 0:
+            es = 0.0
+            lead = np.array([], dtype=str)
         else:
-            lead = genes[peak_idx:][hit_mask[peak_idx:]]
+            n_miss = float(n_total - n_hit)
+            p_hit_inc = hit_w / denom
+            p_hit = np.cumsum(p_hit_inc)
+            p_miss = (pos_arr - np.arange(n_hit, dtype=float)) / n_miss
+            top = p_hit - p_miss
+            bot = (p_hit - p_hit_inc) - p_miss
+            i_top = int(np.argmax(top))
+            i_bot = int(np.argmin(bot))
+            if abs(float(top[i_top])) >= abs(float(bot[i_bot])):
+                es = float(top[i_top])
+                lead = genes[pos_arr[: i_top + 1]]
+            else:
+                es = float(bot[i_bot])
+                lead = genes[pos_arr[i_bot:]]
 
-        # Gene-label permutation null
-        null_es = np.empty(n_perm, dtype=float)
-        for p_i in range(n_perm):
-            perm_idx = rng.choice(n_total, size=n_hit, replace=False)
-            pm = np.zeros(n_total, dtype=bool)
-            pm[perm_idx] = True
-            null_es[p_i], _ = _calc_es(pm)
-
+        null_es = _get_null_es(n_hit)
         if es >= 0:
             pos_null = null_es[null_es >= 0]
             mean_pos = float(np.mean(pos_null)) if len(pos_null) > 0 and np.mean(pos_null) > 0 else 1.0
@@ -197,8 +294,9 @@ def ulm_activity(
     expr: pd.DataFrame,
     network: pd.DataFrame | None = None,
     min_targets: int = 3,
+    backend: str = "auto",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Univariate Linear Model (decoupler-equivalent) for TF/PROGENy activity inference.
+    """Vectorized Univariate Linear Model (decoupler-equivalent) for TF/PROGENy activity inference.
 
     Returns (t_scores_df, p_values_df) shaped (sources x samples).
     """
@@ -207,43 +305,54 @@ def ulm_activity(
     else:
         net = network[["source", "target", "weight"]].copy()
 
+    if backend == "decoupler":
+        import decoupler as dc
+
+        acts, pvals = dc.run_ulm(
+            mat=expr.T, net=net, source="source", target="target", weight="weight", min_n=min_targets, verbose=False
+        )
+        return acts.T, pvals.T
+
     common_genes = expr.index.intersection(net["target"].unique())
     if len(common_genes) < min_targets:
         raise ValueError("Too few overlapping target genes between expression matrix and regulon network.")
 
     Y = expr.loc[common_genes].to_numpy(dtype=float)  # (n_genes, n_samples)
-    # Row-center per sample for ULM across genes
     Y_c = Y - np.mean(Y, axis=0, keepdims=True)
+    syy = np.sum(Y_c ** 2, axis=0)  # (n_samples,)
     n_genes = Y.shape[0]
     df_resid = n_genes - 2
     if df_resid < 2:
         raise ValueError("Not enough genes for ULM residual degrees of freedom.")
 
-    sources = sorted(net["source"].unique())
     gene_to_idx = {g: i for i, g in enumerate(common_genes)}
-    t_mat: dict[str, np.ndarray] = {}
-    p_mat: dict[str, np.ndarray] = {}
+    net_sub = net[net["target"].isin(gene_to_idx)].copy()
+    counts = net_sub.groupby("source")["target"].nunique()
+    valid_sources = sorted(counts[counts >= min_targets].index.tolist())
+    if not valid_sources:
+        return pd.DataFrame(index=[], columns=expr.columns), pd.DataFrame(index=[], columns=expr.columns)
 
-    for src in sources:
-        sub = net[(net["source"] == src) & (net["target"].isin(gene_to_idx))]
-        if len(sub) < min_targets:
-            continue
-        x = np.zeros(n_genes, dtype=float)
-        for _, row in sub.iterrows():
-            x[gene_to_idx[row["target"]]] = float(row["weight"])
-        x_c = x - np.mean(x)
-        sxx = float(np.dot(x_c, x_c))
-        if sxx <= 0:
-            continue
-        beta = (x_c @ Y_c) / sxx  # shape (n_samples,)
-        resid = Y_c - np.outer(x_c, beta)
-        s2 = np.sum(resid ** 2, axis=0) / df_resid
-        se = np.sqrt(np.maximum(s2 / sxx, 1e-18))
-        t_val = beta / se
-        p_val = 2.0 * stats.t.sf(np.abs(t_val), df=df_resid)
-        t_mat[src] = t_val
-        p_mat[src] = p_val
+    src_to_idx = {s: i for i, s in enumerate(valid_sources)}
+    W = np.zeros((n_genes, len(valid_sources)), dtype=float)
+    r_idx = net_sub["target"].map(gene_to_idx).to_numpy(dtype=int)
+    c_idx = net_sub["source"].map(src_to_idx)
+    valid_edge = c_idx.notna().to_numpy()
+    W[r_idx[valid_edge], c_idx[valid_edge].to_numpy(dtype=int)] = net_sub.loc[valid_edge, "weight"].to_numpy(dtype=float)
 
-    t_df = pd.DataFrame(t_mat, index=expr.columns).T
-    p_df = pd.DataFrame(p_mat, index=expr.columns).T
+    W_c = W - np.mean(W, axis=0, keepdims=True)
+    sxx = np.sum(W_c ** 2, axis=0)  # (n_sources,)
+    keep_s = sxx > 0
+    W_c = W_c[:, keep_s]
+    sxx = sxx[keep_s]
+    kept_sources = [s for s, flag in zip(valid_sources, keep_s, strict=True) if flag]
+
+    # Single BLAS matrix multiply computes all (sources x samples) OLS t-statistics simultaneously!
+    sxy = W_c.T @ Y_c  # (n_sources, n_samples)
+    r_denom = np.sqrt(np.maximum(sxx[:, None] * syy[None, :], 1e-30))
+    r_mat = np.clip(sxy / r_denom, -0.999999999, 0.999999999)
+    t_mat = r_mat * np.sqrt(df_resid / np.maximum(1.0 - r_mat ** 2, 1e-18))
+    p_mat = 2.0 * stats.t.sf(np.abs(t_mat), df=df_resid)
+
+    t_df = pd.DataFrame(t_mat, index=kept_sources, columns=expr.columns)
+    p_df = pd.DataFrame(p_mat, index=kept_sources, columns=expr.columns)
     return t_df, p_df
