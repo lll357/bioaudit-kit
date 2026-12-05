@@ -33,12 +33,18 @@ from .mendelian import (
     run_two_sample_mr,
     steiger_directionality_test,
 )
+from .meta_geo import run_multi_geo_meta
 from .ml_benchmark import delong_roc_ci, delong_roc_test
 from .provenance import ProvenanceTracker
 from .reporting import build_executive_briefing, build_html_audit_dashboard
+from .tcga_io import (
+    fetch_tcga_pancancer_clinical,
+    fetch_tcga_pancancer_genes,
+    run_tcga_pancancer_audit,
+)
 from .tme_drug import deconvolve_bulk_tme
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -71,6 +77,10 @@ __all__ = [
     "mr_presso_outlier_test",
     "delong_roc_ci",
     "delong_roc_test",
+    "run_multi_geo_meta",
+    "fetch_tcga_pancancer_clinical",
+    "fetch_tcga_pancancer_genes",
+    "run_tcga_pancancer_audit",
     "build_executive_briefing",
     "build_html_audit_dashboard",
 ]

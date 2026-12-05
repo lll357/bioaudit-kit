@@ -309,20 +309,28 @@ def plot_km_publication(
     ax.grid(linestyle=":", alpha=0.4)
     ax.legend(loc="upper right", fontsize=8.5)
 
-    # Aligned Numbers-at-Risk table
+    # Aligned Numbers-at-Risk table with visible clean rounded time ticks on KM panel
     max_t = float(sub[time_col].max())
-    ticks = np.linspace(0.0, max_t, 6)
+    raw_step = max_t / 5.0
+    nice_step = max(1.0, round(raw_step / 5.0) * 5.0) if raw_step >= 5.0 else max(0.5, round(raw_step, 1))
+    ticks = np.arange(0.0, max_t + 0.25 * nice_step, nice_step)
+    if len(ticks) > 7:
+        ticks = np.linspace(0.0, max_t, 6)
+    ax.set_xlim(-0.03 * max_t, max(max_t * 1.04, float(ticks[-1]) * 1.03))
     ax.set_xticks(ticks)
+    ax.set_xticklabels([f"{t:.0f}" if abs(t - round(t)) < 1e-6 else f"{t:.1f}" for t in ticks], fontsize=8.5)
+    ax.tick_params(axis="x", which="both", bottom=True, labelbottom=True)
+
     ax_tbl.set_xlim(ax.get_xlim())
-    ax_tbl.set_ylim(-0.5, 1.7)
+    ax_tbl.set_ylim(-0.6, 1.75)
     ax_tbl.axis("off")
-    ax_tbl.text(0.0, 1.38, "Number at risk", transform=ax_tbl.get_yaxis_transform(), ha="left", va="center", fontsize=8.2, fontweight="bold", color="#334155")
+    ax_tbl.text(-0.065 * max_t, 1.38, "Number at risk", ha="right", va="center", fontsize=8.2, fontweight="bold", color="#334155")
     for row_y, (lbl, grp, col) in enumerate([(f"Low {target_col}", low, PALETTE["navy"]), (f"High {target_col}", high, PALETTE["crimson"])]):
-        ax_tbl.text(-0.015 * max_t, row_y * 0.62, lbl, ha="right", va="center", fontsize=8.0, fontweight="bold", color=col)
+        ax_tbl.text(-0.065 * max_t, row_y * 0.65, lbl, ha="right", va="center", fontsize=8.0, fontweight="bold", color=col)
         for tk in ticks:
             n_at_risk = int(np.sum(grp[time_col].to_numpy() >= tk))
-            ax_tbl.text(tk, row_y * 0.62, str(n_at_risk), ha="center", va="center", fontsize=8.0, color="#1E293B")
-    ax_tbl.text(0.5, -0.45, f"Time ({time_unit})", transform=ax_tbl.transAxes, ha="center", va="center", fontsize=9.2, color="#1E293B")
+            ax_tbl.text(tk, row_y * 0.65, str(n_at_risk), ha="center", va="center", fontsize=8.1, color="#1E293B")
+    ax_tbl.text(0.5, -0.52, f"Time ({time_unit})", transform=ax_tbl.transAxes, ha="center", va="center", fontsize=9.2, color="#1E293B")
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -13,6 +13,7 @@ import pandas as pd
 import yaml
 
 from .clinical_stats import (
+    audit_km_logrank,
     audit_longitudinal_lmm,
     audit_loo_sensitivity,
     audit_paired_confounders,
@@ -52,6 +53,7 @@ from .mendelian import (
     plot_mr_four_panel,
     run_two_sample_mr,
 )
+from .meta_geo import run_multi_geo_meta
 from .ml_benchmark import run_nested_cv_classification_benchmark, run_survival_cv_benchmark
 from .pathway import preranked_gsea, ssgsea_score, ulm_activity
 from .plotting import (
@@ -78,6 +80,7 @@ from .synthetic import (
     generate_scrna_dataset,
     generate_survival_cohort,
 )
+from .tcga_io import run_tcga_pancancer_audit
 from .tme_drug import (
     correlate_target_with_drugs,
     correlate_target_with_tme,
@@ -741,10 +744,11 @@ def cmd_geo_audit(args: argparse.Namespace) -> int:
     case_mat = expr_sub[case_ids].to_numpy(dtype=float)
     ctrl_mat = expr_sub[ctrl_ids].to_numpy(dtype=float)
 
-    # Vectorized whole-transcriptome Welch t-test (guards near-constant probes against cancellation warnings)
+    # Vectorized whole-transcriptome Welch t-test (guards single-group constant probes against SciPy cancellation warnings)
     logfc = np.nanmean(case_mat, axis=1) - np.nanmean(ctrl_mat, axis=1)
-    var_sum = np.nanvar(case_mat, axis=1, ddof=1) + np.nanvar(ctrl_mat, axis=1, ddof=1)
-    valid_var = np.isfinite(var_sum) & (var_sum > 1e-10)
+    v_case = np.nanvar(case_mat, axis=1, ddof=1)
+    v_ctrl = np.nanvar(ctrl_mat, axis=1, ddof=1)
+    valid_var = np.isfinite(v_case) & np.isfinite(v_ctrl) & (v_case > 1e-8) & (v_ctrl > 1e-8)
     t_pvals = np.ones(len(expr_sub), dtype=float)
     if np.any(valid_var):
         _, pv_valid = scipy_stats.ttest_ind(
@@ -838,6 +842,96 @@ def cmd_geo_audit(args: argparse.Namespace) -> int:
     except ValueError:
         pass
 
+    # Optional GEO Survival Integration (KM + Numbers-at-Risk + RMST + 4-Tier Stepwise Cox + PH Test)
+    time_col = getattr(args, "time_col", None)
+    event_col = getattr(args, "event_col", None)
+    if time_col and event_col:
+        audit_metadata_columns(meta_sub, [time_col, event_col])
+        surv_df = meta_sub.copy()
+        f_col = getattr(args, "filter_col", None)
+        f_vals = getattr(args, "filter_vals", None)
+        if f_col and f_vals:
+            audit_metadata_columns(surv_df, [f_col])
+            allowed = {v.strip() for v in str(f_vals).split(",") if v.strip()}
+            surv_df = surv_df[surv_df[f_col].astype(str).isin(allowed)].copy()
+        surv_df["_time_num"] = pd.to_numeric(surv_df[time_col], errors="coerce")
+        surv_df["_event_num"] = pd.to_numeric(surv_df[event_col], errors="coerce")
+        surv_df = surv_df.dropna(subset=["_time_num", "_event_num"]).copy()
+        surv_df = surv_df[surv_df["_time_num"] > 0].copy()
+
+        divisor = getattr(args, "time_divisor", None)
+        if divisor is None:
+            is_days = "day" in time_col.lower()
+            divisor = 30.4375 if is_days else 1.0
+            t_unit = "Months" if is_days else "Time"
+        else:
+            divisor = float(divisor)
+            t_unit = "Months" if abs(divisor - 30.4375) < 1.0 else "Time"
+        surv_df["_time_scaled"] = surv_df["_time_num"] / divisor
+        surv_df["_event_bin"] = (surv_df["_event_num"] > 0).astype(int)
+
+        s_ids = surv_df["sample_id"].tolist()
+        surv_df[args.target] = expr_sub.loc[args.target, s_ids].to_numpy(dtype=float)
+        for mk in ("ESR1", "MKI67", "FABP4", "PECAM1", "EPCAM", "PTPRC"):
+            if mk in expr_sub.index and mk != args.target:
+                surv_df[mk] = expr_sub.loc[mk, s_ids].to_numpy(dtype=float)
+
+        clin_covs_raw = getattr(args, "survival_covariates", None) or ""
+        clin_covs: list[str] = []
+        for c in [x.strip() for x in clin_covs_raw.split(",") if x.strip()]:
+            if c in surv_df.columns:
+                num_c = pd.to_numeric(surv_df[c], errors="coerce")
+                if num_c.notna().sum() >= 25 and num_c.nunique() >= 2:
+                    surv_df[f"_cov_{c}"] = num_c
+                    clin_covs.append(f"_cov_{c}")
+
+        if len(surv_df) >= 20 and int(surv_df["_event_bin"].sum()) >= 5:
+            km_res = audit_km_logrank(surv_df, "_time_scaled", "_event_bin", args.target)
+            rmst_res = audit_rmst_difference(surv_df, "_time_scaled", "_event_bin", args.target)
+            cox_tbl = audit_stepwise_cox(
+                surv_df,
+                "_time_scaled",
+                "_event_bin",
+                args.target,
+                base_cols=[c for c in ("ESR1",) if c in surv_df.columns],
+                clinical_cols=clin_covs,
+                prolif_col="MKI67" if "MKI67" in surv_df.columns else None,
+                tissue_cols=[c for c in ("FABP4", "PECAM1", "EPCAM", "PTPRC") if c in surv_df.columns],
+            )
+            cox_tbl.to_csv(tbl_dir / "geo_stepwise_cox.csv", index=False)
+            (tbl_dir / "geo_km_rmst_summary.json").write_text(
+                json.dumps({"km": km_res, "rmst": rmst_res}, indent=2), encoding="utf-8"
+            )
+            fig_km = plot_km_publication(
+                surv_df,
+                "_time_scaled",
+                "_event_bin",
+                args.target,
+                fig_dir / "fig_km_survival.png",
+                title=f"{parsed['series_id']} Survival Audit — {args.target}",
+                time_unit=t_unit,
+                rmst_diff=rmst_res,
+            )
+            tables["4. Stepwise Cox Confounder Ladder + Schoenfeld PH Audit"] = cox_tbl
+            figures.append(("Figure. Kaplan-Meier Survival Curve & RMST Audit", fig_km))
+            target_row["km_logrank_p"] = km_res["logrank_p"]
+            target_row["rmst_diff"] = rmst_res["rmst_diff"]
+            target_row["rmst_p"] = rmst_res["p_val"]
+            if not cox_tbl.empty:
+                target_row["cox_full_hr"] = float(cox_tbl.iloc[-1]["hr"])
+                target_row["cox_full_p"] = float(cox_tbl.iloc[-1]["p_val"])
+                target_row["cox_target_ph_p"] = float(cox_tbl.iloc[-1]["target_ph_p"])
+            pd.DataFrame([target_row]).to_csv(tbl_dir / "target_audit_summary.csv", index=False)
+            tracker.log_params(
+                "survival_audit",
+                {
+                    "n_surv": int(len(surv_df)),
+                    "events": int(surv_df["_event_bin"].sum()),
+                    "logrank_p": km_res["logrank_p"],
+                    "rmst_diff": rmst_res["rmst_diff"],
+                },
+            )
+
     if args.run_ml:
         y_bin = pd.Series((meta_sub[args.group_col].astype(str) == args.case).astype(int).values)
         # Keep top 500 variable genes for fast leak-free ML screening on full transcriptomes
@@ -878,6 +972,52 @@ def cmd_geo_audit(args: argparse.Namespace) -> int:
         provenance=tracker.to_dict(),
     )
     print(json.dumps(target_row, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_meta_geo(args: argparse.Namespace) -> int:
+    """Run multi-cohort GEO/CSV Meta-Analysis from a YAML cohort specification."""
+    cfg_path = Path(args.config)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Meta-GEO YAML config not found: {cfg_path}")
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cohorts = cfg.get("cohorts", [])
+    base = cfg_path.parent
+    resolved_cohorts = []
+    for c in cohorts:
+        c2 = dict(c)
+        for pkey in ("matrix", "gpl", "expr_csv", "meta_csv"):
+            if c2.get(pkey) and not Path(str(c2[pkey])).is_absolute():
+                c2[pkey] = str((base / str(c2[pkey])).resolve())
+        resolved_cohorts.append(c2)
+
+    res = run_multi_geo_meta(
+        cohort_specs=resolved_cohorts,
+        target_gene=str(args.target or cfg["target"]),
+        out_dir=args.out or cfg.get("output_dir", "./meta_geo_output"),
+        expected_direction=int(cfg.get("expected_direction", 1)),
+        positive_controls=cfg.get("positive_controls"),
+        meta_method=str(args.meta_method or cfg.get("meta_method", "reml")),
+        hksj=bool(args.hksj or cfg.get("hksj", False)),
+        seed=int(args.seed if args.seed is not None else cfg.get("seed", 42)),
+    )
+    print(json.dumps({"target": res["target"], "verdict": res["verdict"], "k": res["meta_raw"]["k"], "pooled_g": res["meta_raw"]["pooled_effect"], "p_val": res["meta_raw"]["p_val"], "I2": res["meta_raw"]["I2"]}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_tcga_pancancer(args: argparse.Namespace) -> int:
+    """Run live (or cached) 33-cancer TCGA PanCanAtlas audit via UCSC Xena."""
+    cancers = [c.strip().upper() for c in args.cancers.split(",") if c.strip()] if args.cancers else None
+    res = run_tcga_pancancer_audit(
+        target_gene=args.target,
+        out_dir=args.out,
+        endpoint=args.endpoint,
+        cancer_types=cancers,
+        include_tme_heatmap=not args.no_tme_heatmap,
+        cache_dir=args.cache_dir,
+        seed=args.seed,
+    )
+    print(json.dumps(res["summary"], indent=2, ensure_ascii=False))
     return 0
 
 
@@ -937,6 +1077,12 @@ def cmd_run_config(args: argparse.Namespace) -> int:
             ctrl=g_cfg.get("ctrl"),
             collapse_method=str(g_cfg.get("collapse_method", "max_iqr")),
             deconv_method=str(g_cfg.get("deconv_method", "nnls")),
+            time_col=g_cfg.get("time_col"),
+            event_col=g_cfg.get("event_col"),
+            time_divisor=g_cfg.get("time_divisor"),
+            survival_covariates=",".join(g_cfg.get("survival_covariates", [])) if isinstance(g_cfg.get("survival_covariates"), list) else g_cfg.get("survival_covariates"),
+            filter_col=g_cfg.get("filter_col"),
+            filter_vals=",".join(str(x) for x in g_cfg.get("filter_vals", [])) if isinstance(g_cfg.get("filter_vals"), list) else g_cfg.get("filter_vals"),
             run_ml=bool(cfg.get("ml_benchmark", {}).get("enabled", False)),
             run_r=bool(cfg.get("r_dual_stack", {}).get("enabled", False)) and not args.skip_r,
             rscript=args.rscript or cfg.get("r_dual_stack", {}).get("rscript"),
@@ -944,6 +1090,32 @@ def cmd_run_config(args: argparse.Namespace) -> int:
             seed=seed,
         )
         return cmd_geo_audit(ns)
+
+    if mode == "meta_geo":
+        ns = argparse.Namespace(
+            config=str(cfg_path),
+            target=None,
+            out=str(out_dir),
+            meta_method=None,
+            hksj=False,
+            seed=seed,
+        )
+        return cmd_meta_geo(ns)
+
+    if mode == "tcga_pancancer":
+        t_cfg = cfg.get("tcga", {})
+        c_list = t_cfg.get("cancers")
+        c_str = ",".join(c_list) if isinstance(c_list, list) else c_list
+        ns = argparse.Namespace(
+            target=str(t_cfg["target"]),
+            endpoint=str(t_cfg.get("endpoint", "OS")),
+            cancers=c_str,
+            no_tme_heatmap=not bool(t_cfg.get("include_tme_heatmap", True)),
+            cache_dir=t_cfg.get("cache_dir"),
+            out=str(out_dir),
+            seed=seed,
+        )
+        return cmd_tcga_pancancer(ns)
 
     if mode == "synthetic_demo":
         anc_cfg = cfg.get("ancova_ladder", {})
@@ -1025,7 +1197,7 @@ def cmd_run_config(args: argparse.Namespace) -> int:
         return cmd_dock(ns)
 
     raise ValueError(
-        f"Unsupported YAML mode '{mode}'. Use 'synthetic_demo', 'audit_csv', 'geo_audit', 'mr', 'docking', or 'pipeline'."
+        f"Unsupported YAML mode '{mode}'. Use 'synthetic_demo', 'audit_csv', 'geo_audit', 'meta_geo', 'tcga_pancancer', 'mr', 'docking', or 'pipeline'."
     )
 
 
@@ -1112,12 +1284,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_geo.add_argument("--ctrl", default=None, help="Control group label")
     p_geo.add_argument("--collapse-method", default="max_iqr", choices=["max_iqr", "max_mean", "max_var", "median"], help="Probe-to-gene collapse strategy")
     p_geo.add_argument("--deconv-method", default="nnls", choices=["nnls", "svr"], help="Bulk TME deconvolution solver")
+    p_geo.add_argument("--time-col", default=None, help="Optional parsed survival time column for KM + RMST + Stepwise Cox")
+    p_geo.add_argument("--event-col", default=None, help="Optional parsed survival event (0/1) column")
+    p_geo.add_argument("--time-divisor", type=float, default=None, help="Optional time divisor (auto 30.4375 if 'day' in column name)")
+    p_geo.add_argument("--survival-covariates", default=None, help="Comma-separated clinical covariate columns for Stepwise Cox")
+    p_geo.add_argument("--filter-col", default=None, help="Optional clinical subset filter column for survival analysis")
+    p_geo.add_argument("--filter-vals", default=None, help="Comma-separated exact allowed values for --filter-col")
     p_geo.add_argument("--run-ml", action="store_true", help="Run anti-leakage nested-CV ML benchmark")
     p_geo.add_argument("--run-r", action="store_true", help="Also run native R limma/GSVA bridge")
     p_geo.add_argument("--rscript", default=None, help="Optional explicit path to Rscript")
     p_geo.add_argument("--out", default="./geo_audit_output", help="Output directory")
     p_geo.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     p_geo.set_defaults(func=cmd_geo_audit)
+
+    p_mg = sub.add_parser("meta-geo", help="Multi-cohort GEO/CSV Meta-Analysis (Gates 0-6, REML+HKSJ, Forest & HTML)")
+    p_mg.add_argument("--config", required=True, help="Path to multi-cohort YAML specification")
+    p_mg.add_argument("--target", default=None, help="Override target gene from YAML")
+    p_mg.add_argument("--meta-method", default=None, choices=["reml", "pm", "dl"], help="Override tau^2 estimator")
+    p_mg.add_argument("--hksj", action="store_true", help="Use HKSJ t-adjusted CI & P as primary")
+    p_mg.add_argument("--out", default=None, help="Override output directory")
+    p_mg.add_argument("--seed", type=int, default=None, help="Override random seed")
+    p_mg.set_defaults(func=cmd_meta_geo)
+
+    p_tcga = sub.add_parser("tcga-pancancer", help="Live/cached 33-cancer TCGA PanCanAtlas audit via UCSC Xena")
+    p_tcga.add_argument("--target", required=True, help="Target gene symbol (e.g. CDC7, ADRB2, ESR1)")
+    p_tcga.add_argument("--endpoint", default="OS", choices=["OS", "PFI", "DFI", "DSS"], help="TCGA CDR survival endpoint")
+    p_tcga.add_argument("--cancers", default=None, help="Optional comma-separated TCGA cancer types (default: all 33)")
+    p_tcga.add_argument("--no-tme-heatmap", action="store_true", help="Skip 11-marker TME/checkpoint correlation heatmap")
+    p_tcga.add_argument("--cache-dir", default=None, help="Custom cache directory (defaults to BIOAUDIT_CACHE_DIR)")
+    p_tcga.add_argument("--out", default="./tcga_pancancer_output", help="Output directory")
+    p_tcga.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
+    p_tcga.set_defaults(func=cmd_tcga_pancancer)
 
     return p
 

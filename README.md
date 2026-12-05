@@ -17,7 +17,8 @@
 | :--- | :--- | :--- |
 | **Provenance & Methods** | `bioaudit.provenance` | Logs input SHA256 hashes, Python/R package versions, git SHA, random seed, PRISMA counts → `provenance.json` + auto-drafted SCI `METHODS_DRAFT.md` |
 | **Hard Audit Gates (0–3, 6)** | `bioaudit.gates` | Exact clinical column whitelisting, matrix scale diagnostics, duplicate cohort blocking, pharmacodynamic positive controls, honest 4-tier verdict |
-| **GEO Ingestion & Reference Hub** | `bioaudit.geo_io`, `bioaudit.datasets` | Ragged-safe NCBI GEO `series_matrix.txt(.gz)` parser, GPL annotation loader/cacher, transparent multi-mapped probe collapse (`max_iqr`/`max_mean`/`median`), 15 curated oncology hallmarks, 10 TF regulons, 25 LR pairs & SHA256-verified cache |
+| **GEO Ingestion & Multi-Cohort Meta** | `bioaudit.geo_io`, `bioaudit.meta_geo`, `bioaudit.datasets` | Ragged-safe NCBI GEO `series_matrix.txt(.gz)` parser, GPL annotation loader/cacher, transparent multi-mapped probe collapse (`max_iqr`), integrated **GEO survival (KM + RMST + 4-tier Cox + PH)**, and **Gate 0–6 multi-cohort GEO Meta engine** (`bioaudit meta-geo`) with positive controls & Forest + HTML reports |
+| **TCGA Pan-Cancer Direct Engine** | `bioaudit.tcga_io` | Zero-dependency UCSC Xena PanCanAtlas client (**11,040 samples across all 33 TCGA cancers** with local cache, Redaction exclusion & patient deduplication), 33-cancer Tumor vs. Normal boxplot, Pan-Cancer Cox HR Forest + REML Meta (`OS`/`PFI`/`DFI`/`DSS`), and 33×11 TME/Checkpoint/MKI67 Spearman heatmap |
 | **Clinical Biostatistics (Gate 4)** | `bioaudit.clinical_stats` | Paired tissue-composition OLS residuals (`FABP4/PECAM1/EPCAM/COL1A1`), Leave-One-Out (LOO), standardized 4-tier ANCOVA ladder (`M1–M4` with HC3, exact t-CI, Rank-ANCOVA & `df >= 5` guard), longitudinal LMM, Random-Effects Meta (**REML / Paule-Mandel / DL + HKSJ + 95% Prediction Interval**, `I²`, LOO, Egger), 4-tier stepwise Cox PH (**with Schoenfeld PH test**), **Greenwood RMST difference** (cross-verified `< 1e-6` vs R `survival`), and **Batch-PCA confounding audit** |
 | **Pathway & TF Activity** | `bioaudit.pathway` | Tie-aware vectorized ssGSEA (aligned with R `GSVA`, `r > 0.995`), exact `O(k log k)` vectorized Pre-ranked GSEA (`gseapy` auto-route + offline engine), single-BLAS ULM pathway & TF activity inference (`decoupler`-aligned) |
 | **TME Deconvolution & Drug IC50** | `bioaudit.tme_drug` | ESTIMATE-style Immune/Stromal/Purity + 10-lineage TME scoring, **linear-space NNLS (EPIC-style) & Nu-SVR (CIBERSORT-style) bulk deconvolution** with permutation P-values, Geeleher/oncoPredict-style Ridge IC50 predictor |
@@ -72,11 +73,19 @@ bioaudit demo --out ./demo_output --seed 42
 
 ### 4. YAML-Driven Pipeline & Real-Data CLI Commands
 ```bash
-# Inspect exact GEO phenotype columns first (Gate 0 helper), then run full real GEO audit -> MD + DOCX + HTML
+# Inspect exact GEO phenotype columns first (Gate 0 helper), then run full real GEO + Survival audit -> MD + DOCX + HTML
 bioaudit geo-audit --matrix ./GSE42568_series_matrix.txt.gz --inspect-only
 bioaudit geo-audit --matrix ./GSE42568_series_matrix.txt.gz --auto-gpl \
   --target CDC7 --group-col char_tissue --case "breast cancer" --ctrl "normal breast" \
+  --time-col char_relapse_free_survival_time_days --event-col char_relapse_free_survival_event \
+  --survival-covariates char_age,char_grade,char_lymph_node_status --filter-col char_er_status --filter-vals 1 \
   --deconv-method nnls --run-ml --run-r --out ./gse42568_audit
+
+# Multi-cohort GEO/CSV REML+HKSJ Meta-Analysis with Gate 1 overlap guard & positive controls
+bioaudit meta-geo --config ./my_cohorts_meta.yaml --out ./meta_geo_out
+
+# Live / cached 33-cancer TCGA PanCanAtlas audit via UCSC Xena (Tumor vs Normal + Cox Forest + TME Heatmap)
+bioaudit tcga-pancancer --target CDC7 --endpoint OS --out ./tcga_cdc7_out
 
 # Run a single- or multi-stage YAML-configured audit workflow (`mode: pipeline`)
 bioaudit run examples/demo_config.yaml --out ./yaml_demo_out
@@ -134,13 +143,13 @@ Browse the fully executed, real-data Jupyter Notebook with embedded tables and 3
 ### 7. Zero-Setup Reproducible Docker Container (Python + R Dual-Stack)
 ```bash
 # Build the Python 3.11 + R 4.4.1 (limma + GSVA) reproducible image
-docker build -t bioaudit-kit:0.5.0 .
+docker build -t bioaudit-kit:0.6.0 .
 
 # Verify both Python and R environments inside the container
-docker run --rm bioaudit-kit:0.5.0 env-check
+docker run --rm bioaudit-kit:0.6.0 env-check
 
 # Run full Python + R dual-stack demo and export reports/figures to host
-docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.5.0 demo --out /work/out --run-r
+docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.6.0 demo --out /work/out --run-r
 ```
 
 ### 8. Run Automated Tests & Linter
