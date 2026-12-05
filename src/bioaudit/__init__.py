@@ -1,5 +1,7 @@
 """bioaudit-kit: Reviewer-grade reproducible Python + R multi-omics audit engine."""
 
+__version__ = "0.7.0"
+
 from .clinical_stats import (
     audit_batch_pca_association,
     audit_km_logrank,
@@ -43,8 +45,7 @@ from .tcga_io import (
     run_tcga_pancancer_audit,
 )
 from .tme_drug import deconvolve_bulk_tme
-
-__version__ = "0.6.0"
+from .web_ui import BioAuditWorkbench, create_workbench_server, launch_workbench
 
 __all__ = [
     "__version__",
@@ -83,4 +84,7 @@ __all__ = [
     "run_tcga_pancancer_audit",
     "build_executive_briefing",
     "build_html_audit_dashboard",
+    "BioAuditWorkbench",
+    "create_workbench_server",
+    "launch_workbench",
 ]

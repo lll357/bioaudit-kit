@@ -32,11 +32,12 @@ def _clean_char_key(raw: str) -> str:
     return k or "field"
 
 
-def parse_geo_series_matrix(path: str | Path) -> dict[str, Any]:
+def parse_geo_series_matrix(path: str | Path, metadata_only: bool = False) -> dict[str, Any]:
     """Parse an NCBI GEO `*_series_matrix.txt(.gz)` file into probe expression & structured phenotype tables.
 
     Robustly handles ragged/shifted `!Sample_characteristics_ch1` rows by parsing `key: value`
     pairs cell-by-cell per sample rather than assuming fixed row-to-field alignment.
+    When `metadata_only=True`, stops right after the expression table header for instant Gate-0 inspection.
     """
     src = Path(path)
     if not src.exists():
@@ -66,6 +67,13 @@ def parse_geo_series_matrix(path: str | Path) -> dict[str, Any]:
                 continue
 
             if line.startswith("!series_matrix_table_begin"):
+                if metadata_only:
+                    hdr_line = fh.readline().rstrip("\r\n")
+                    if hdr_line and not sample_ids:
+                        hdr_parts = [_strip_quotes(x) for x in hdr_line.split("\t")]
+                        if len(hdr_parts) > 1:
+                            sample_ids = hdr_parts[1:]
+                    break
                 in_table = True
                 continue
             if not line.startswith("!"):
@@ -92,19 +100,22 @@ def parse_geo_series_matrix(path: str | Path) -> dict[str, Any]:
             elif tag == "!Sample_characteristics_ch1":
                 char_rows.append(vals)
 
-    if not table_lines:
-        raise ValueError(f"No expression table found inside GEO series matrix: {src}")
+    if metadata_only:
+        expr_df = pd.DataFrame(columns=sample_ids)
+    else:
+        if not table_lines:
+            raise ValueError(f"No expression table found inside GEO series matrix: {src}")
 
-    expr_df = pd.read_csv(
-        io.StringIO("\n".join(table_lines)),
-        sep="\t",
-        index_col=0,
-        quotechar='"',
-        low_memory=False,
-    )
-    expr_df.index = expr_df.index.astype(str).map(_strip_quotes)
-    expr_df.columns = expr_df.columns.astype(str).map(_strip_quotes)
-    expr_df = expr_df.apply(pd.to_numeric, errors="coerce")
+        expr_df = pd.read_csv(
+            io.StringIO("\n".join(table_lines)),
+            sep="\t",
+            index_col=0,
+            quotechar='"',
+            low_memory=False,
+        )
+        expr_df.index = expr_df.index.astype(str).map(_strip_quotes)
+        expr_df.columns = expr_df.columns.astype(str).map(_strip_quotes)
+        expr_df = expr_df.apply(pd.to_numeric, errors="coerce")
 
     n_samples = len(sample_ids) if sample_ids else expr_df.shape[1]
     if not sample_ids:

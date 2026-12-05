@@ -1,7 +1,8 @@
 # Reproducible Python + R Dual-Stack Container for bioaudit-kit
-# Build:  docker build -t bioaudit-kit:0.6.0 .
-# Check:  docker run --rm bioaudit-kit:0.6.0 env-check
-# Demo:   docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.6.0 demo --out /work/out --run-r
+# Build:  docker build -t bioaudit-kit:0.7.0 .
+# Check:  docker run --rm bioaudit-kit:0.7.0 env-check
+# Demo:   docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.7.0 demo --out /work/out --run-r
+# Web UI: docker run --rm -p 8765:8765 -v "$PWD/ui:/work/ui" bioaudit-kit:0.7.0 ui --host 0.0.0.0 --port 8765 --workspace /work/ui
 
 FROM rocker/r-ver:4.4.1
 
@@ -46,10 +47,12 @@ COPY r ./r
 COPY examples ./examples
 
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install --upgrade pip setuptools wheel \
     && /opt/venv/bin/pip install ".[dev]"
 
 ENV PATH="/opt/venv/bin:${PATH}"
+
+EXPOSE 8765
 
 # 4. Non-root execution user & default working directory
 RUN useradd -m -u 1000 bioaudit && mkdir -p /work && chown -R bioaudit:bioaudit /work

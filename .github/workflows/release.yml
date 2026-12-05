@@ -1,0 +1,83 @@
+name: Release & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package, build tools, and dev dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel build twine
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src tests
+
+      - name: Run full test suite
+        run: pytest -v
+
+      - name: Build sdist and wheel
+        run: |
+          python -m build
+          twine check dist/*
+
+      - name: Verify bundled R scripts and Web UI in wheel
+        run: |
+          python -c "import zipfile, glob; whl=glob.glob('dist/*.whl')[0]; z=zipfile.ZipFile(whl); names=set(z.namelist()); required={'bioaudit/web_ui.py','bioaudit/meta_geo.py','bioaudit/tcga_io.py','bioaudit/r_scripts/run_limma_gsva.R','bioaudit/r_scripts/run_twosamplemr_bridge.R','bioaudit/r_scripts/run_oncopredict_bridge.R','bioaudit/r_scripts/run_seurat_cellchat.R'}; missing=required-names; assert not missing, f'Missing from wheel: {missing}'; print('Verified wheel:', whl, len(names), 'files')"
+
+      - name: Upload build distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: bioaudit-kit-dist
+          path: dist/*
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: bioaudit-kit-dist
+          path: dist
+
+      - name: Create GitHub Release with wheel and sdist
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
+
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bioaudit-kit
+    permissions:
+      id-token: write
+    steps:
+      - name: Download build distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: bioaudit-kit-dist
+          path: dist
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

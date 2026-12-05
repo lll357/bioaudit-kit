@@ -88,6 +88,7 @@ from .tme_drug import (
     predict_drug_sensitivity_ridge,
     score_tme_microenvironment,
 )
+from .web_ui import launch_workbench
 
 
 def cmd_env_check(args: argparse.Namespace) -> int:
@@ -655,7 +656,7 @@ def cmd_geo_audit(args: argparse.Namespace) -> int:
     from statsmodels.stats.multitest import multipletests
 
     geo_path = Path(args.matrix)
-    parsed = parse_geo_series_matrix(geo_path)
+    parsed = parse_geo_series_matrix(geo_path, metadata_only=bool(args.inspect_only))
     pheno = parsed["pheno"]
 
     if args.inspect_only:
@@ -668,8 +669,7 @@ def cmd_geo_audit(args: argparse.Namespace) -> int:
             "series_id": parsed["series_id"],
             "platform_id": parsed["platform_id"],
             "title": parsed["title"],
-            "n_probes": int(parsed["expr_probes"].shape[0]),
-            "n_samples": int(parsed["expr_probes"].shape[1]),
+            "n_samples": int(len(pheno)),
             "phenotype_columns": col_summary,
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -1021,6 +1021,16 @@ def cmd_tcga_pancancer(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Launch the local interactive bioaudit-kit Web Workbench."""
+    return launch_workbench(
+        host=args.host,
+        port=args.port,
+        workspace_dir=args.workspace,
+        open_browser=args.open,
+    )
+
+
 def cmd_run_config(args: argparse.Namespace) -> int:
     """Execute a YAML-configured reproducible audit workflow (`bioaudit run config.yaml`)."""
     cfg_path = Path(args.config)
@@ -1315,6 +1325,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tcga.add_argument("--out", default="./tcga_pancancer_output", help="Output directory")
     p_tcga.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
     p_tcga.set_defaults(func=cmd_tcga_pancancer)
+
+    p_ui = sub.add_parser("ui", help="Launch interactive local Web Workbench (Gate-0 inspector, live runs, figures & reports)")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1 loopback)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_ui.add_argument("--workspace", default="./bioaudit_workbench", help="Directory for UI job outputs & uploads")
+    p_ui.add_argument("--open", action="store_true", help="Automatically open default web browser")
+    p_ui.set_defaults(func=cmd_ui)
 
     return p
 

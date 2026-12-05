@@ -29,6 +29,7 @@
 | **Molecular Docking & 3D** | `bioaudit.docking` | RCSB PDB / PubChem auto-fetch, physiological pH 7.4 **Meeko + RDKit** ligand PDBQT prep (Unicode-path safe), AutoDock Vina 1.2 docking, **in-place symmetry-corrected Redocking RMSD (`< 2.0 Å` gate)**, geometry-typed H-bond/Salt Bridge/π–π/Halogen/Hydrophobic profiling, headless PyMOL 3D ray-tracing + 2D contact schematic |
 | **R Dual-Stack Bridge** | `bioaudit.r_bridge` + `bioaudit.r_scripts` | Wheel/Docker-safe `importlib.resources` bundled R scripts; cross-OS + Windows Registry `Rscript` auto-discovery; complete Python wrappers for native R `limma` + `GSVA`, `TwoSampleMR`, `oncoPredict`, and `Seurat`/`CellChat` with `sessionInfo()` logging |
 | **Publication Plots & Dashboards** | `bioaudit.plotting`, `bioaudit.reporting` | 300 DPI Nature/Okabe-Ito figures (Forest, ANCOVA ladder, **KM + At-Risk + RMST**, **2D-repulsed Volcano**, ROC+Calibration+DCA, LR bubble, TME lollipop) + synchronized Markdown, Word (`.docx`), and **self-contained base64 HTML audit dashboard** |
+| **Interactive Web Workbench** | `bioaudit.web_ui` (`bioaudit ui`) | Zero-extra-dependency offline local Web Workbench (`127.0.0.1:8765`) with drag-and-drop file upload, **Gate-0 live column/value inspector**, isolated CLI subprocess runner with exact reproducible command copy, live logs, 300 DPI lightbox gallery, inline CSV table viewer & HTML/DOCX downloads |
 
 ---
 
@@ -71,7 +72,13 @@ Generates a deterministic synthetic multi-cohort benchmark (paired pre/post coho
 bioaudit demo --out ./demo_output --seed 42
 ```
 
-### 4. YAML-Driven Pipeline & Real-Data CLI Commands
+### 4. Interactive Local Web Workbench (`bioaudit ui`)
+Launch the zero-extra-dependency local browser workbench (Gate-0 column dropdown inspector, live logs, 300 DPI figure lightbox, interactive CSV table explorer, and HTML/DOCX exports):
+```bash
+bioaudit ui --host 127.0.0.1 --port 8765 --workspace ./bioaudit_workbench --open
+```
+
+### 5. YAML-Driven Pipeline & Real-Data CLI Commands
 ```bash
 # Inspect exact GEO phenotype columns first (Gate 0 helper), then run full real GEO + Survival audit -> MD + DOCX + HTML
 bioaudit geo-audit --matrix ./GSE42568_series_matrix.txt.gz --inspect-only
@@ -111,7 +118,7 @@ bioaudit dock --pdb 3ERT --ligand 449459 --cocrystal-resname OHT --chain A --pym
   --title "ESR1 (3ERT) + 4-Hydroxytamoxifen" --out ./dock_out
 ```
 
-### 5. Python API Cookbook
+### 6. Python API Cookbook
 ```python
 from bioaudit.clinical_stats import audit_response_ancova_ladder, random_effects_meta
 from bioaudit.pathway import ssgsea_score, ulm_activity
@@ -136,23 +143,26 @@ pred_ic50, qc = predict_drug_sensitivity_ridge(gdsc_expr, gdsc_ic50, expr_genes_
 ml_res = run_nested_cv_classification_benchmark(X_samples_by_genes, y_binary, outer_folds=5, inner_folds=3)
 ```
 
-### 6. Real Public GEO Cohort Benchmark Notebook (`GSE42568`)
+### 7. Real Public GEO Cohort Benchmark Notebook (`GSE42568`)
 Browse the fully executed, real-data Jupyter Notebook with embedded tables and 300 DPI figures directly on GitHub:
 - **[`notebooks/01_real_geo_benchmark_GSE42568.ipynb`](notebooks/01_real_geo_benchmark_GSE42568.ipynb)** — Real Affymetrix `GPL570` breast cancer cohort (`n = 121`: 104 tumors + 17 normal) demonstrating official probe collapse, Gate 0/2 audits, adipocyte/endothelial tissue-composition confounding (`FABP4`/`PECAM1` vs. `EPCAM`/`MKI67`), `ssGSEA` + `ULM` TF activity, 10-lineage TME deconvolution, 4-tier stepwise Cox RFS, and anti-leakage Nested-CV `ER+` vs. `ER-` classification (ROC, Calibration & DCA).
 
-### 7. Zero-Setup Reproducible Docker Container (Python + R Dual-Stack)
+### 8. Zero-Setup Reproducible Docker Container (Python + R Dual-Stack)
 ```bash
 # Build the Python 3.11 + R 4.4.1 (limma + GSVA) reproducible image
-docker build -t bioaudit-kit:0.6.0 .
+docker build -t bioaudit-kit:0.7.0 .
 
 # Verify both Python and R environments inside the container
-docker run --rm bioaudit-kit:0.6.0 env-check
+docker run --rm bioaudit-kit:0.7.0 env-check
 
 # Run full Python + R dual-stack demo and export reports/figures to host
-docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.6.0 demo --out /work/out --run-r
+docker run --rm -v "$PWD/demo_out:/work/out" bioaudit-kit:0.7.0 demo --out /work/out --run-r
+
+# Launch the interactive Web Workbench from Docker (bind 0.0.0.0 inside container)
+docker run --rm -p 8765:8765 -v "$PWD/workbench:/work/ui" bioaudit-kit:0.7.0 ui --host 0.0.0.0 --port 8765 --workspace /work/ui
 ```
 
-### 8. Run Automated Tests & Linter
+### 9. Run Automated Tests & Linter
 ```bash
 ruff check src tests
 pytest -v
